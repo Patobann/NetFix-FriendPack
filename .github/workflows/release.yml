@@ -55,6 +55,17 @@ jobs:
         run: |
           & .\tools\build-release.ps1 -Version $env:REL_VERSION -Repo $env:REL_REPO -Notes $env:REL_NOTES
 
+      - name: Verify committed SHA256SUMS.txt matches release.json
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: powershell
+        run: |
+          $manifest = Get-Content -LiteralPath 'dist\release.json' -Raw | ConvertFrom-Json
+          $committedSha = (Get-FileHash -LiteralPath 'SHA256SUMS.txt' -Algorithm SHA256).Hash.ToLowerInvariant()
+          if (-not $manifest.sums_sha256 -or $committedSha -cne $manifest.sums_sha256) {
+            throw "Committed SHA256SUMS.txt ($committedSha) does not match release.json sums_sha256 ($($manifest.sums_sha256)). Run tools\build-release.ps1 -UpdateSourceFiles before tagging."
+          }
+          Write-Host "[OK] SHA256SUMS.txt matches release.json ($committedSha)"
+
       - name: Upload build artifact (manual run)
         if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
         uses: actions/upload-artifact@v4

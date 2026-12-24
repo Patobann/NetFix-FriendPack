@@ -6,7 +6,7 @@ param(
     [string]$SyncBase=''
 )
 $ErrorActionPreference='Stop'
-$script:AppVersion='2.1.0'
+$script:AppVersion='2.1.1'
 $script:Base=Split-Path -Parent $PSScriptRoot
 $script:Self=$PSCommandPath
 $script:Root=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'NetFix FriendPack 2'
@@ -475,6 +475,69 @@ function Sync-RescueFiles {
     }
     return $updated
 }
+function Get-WinDivertInfo {
+    $regPath='HKLM:\SYSTEM\CurrentControlSet\Services\WinDivert'
+    $hasReg=Test-Path -LiteralPath $regPath
+    $ctl=Get-Service -Name 'WinDivert' -ErrorAction SilentlyContinue
+    try{
+        if(-not $hasReg -and -not $ctl){return $null}
+        $status=if($ctl){[string]$ctl.Status}else{'Unknown'}
+        $img='';$delFlag=$false
+        if($hasReg){
+            $prop=Get-ItemProperty -LiteralPath $regPath -ErrorAction SilentlyContinue
+            if($prop){
+                if($prop.PSObject.Properties.Name -contains 'ImagePath'){$img=[string]$prop.ImagePath}
+                if($prop.PSObject.Properties.Name -contains 'DeleteFlag'){$delFlag=([int]$prop.DeleteFlag -eq 1)}
+            }
+        }
+        $fp=$img.Trim().Trim('"')
+        if($fp.StartsWith('\??\',[StringComparison]::Ordinal)){$fp=$fp.Substring(4)}
+        return [pscustomobject]@{Status=$status;ImagePath=$img;FilePath=$fp;DeleteFlag=$delFlag}
+    }finally{if($ctl){$ctl.Dispose()}}
+}
+function Test-OwnedWinDivertPath([string]$FilePath){
+    if([string]::IsNullOrWhiteSpace($FilePath)){return $false}
+    try{
+        $norm=[IO.Path]::GetFullPath($FilePath)
+        if([IO.Path]::GetFileName($norm) -ine 'WinDivert64.sys'){return $false}
+        $runsPrefix=([IO.Path]::GetFullPath((Join-Path $script:EngineRoot 'runs')).TrimEnd('\')+'\')
+        if($norm.StartsWith($runsPrefix,[StringComparison]::OrdinalIgnoreCase)){return $true}
+        if($script:State -and $script:State.Previous -and $script:State.Previous.Exe){
+            $prevSys=[IO.Path]::GetFullPath((Join-Path ([IO.Path]::GetDirectoryName($script:State.Previous.Exe)) 'WinDivert64.sys'))
+            if($norm -ieq $prevSys){return $true}
+        }
+    }catch{return $false}
+    return $false
+}
+function Reset-OwnedWinDivert {
+    $active=@(Get-Process -Name 'winws','winws2','goodbyedpi' -ErrorAction SilentlyContinue)
+    if($active.Count){return}
+    $wd=Get-WinDivertInfo
+    if(-not $wd -or -not (Test-OwnedWinDivertPath $wd.FilePath)){return}
+    if($wd.Status -eq 'Running'){
+        $null=& $script:Sc stop WinDivert 2>&1
+        $clock=[Diagnostics.Stopwatch]::StartNew()
+        do{
+            Start-Sleep -Milliseconds 250
+            $wd=Get-WinDivertInfo
+        }while($wd -and $wd.Status -ne 'Stopped' -and $clock.Elapsed.TotalSeconds -lt 5)
+    }
+    $wd=Get-WinDivertInfo
+    if($wd -and $wd.Status -eq 'Stopped' -and -not $wd.DeleteFlag){
+        $null=& $script:Sc delete WinDivert 2>&1
+        $clock=[Diagnostics.Stopwatch]::StartNew()
+        do{
+            Start-Sleep -Milliseconds 250
+            $wd=Get-WinDivertInfo
+        }while($wd -and $clock.Elapsed.TotalSeconds -lt 3)
+    }
+    $wd=Get-WinDivertInfo
+    if(-not $wd){
+        Say 'Драйвер WinDivert выгружен для запуска из актуальной папки.' OK
+    }else{
+        Say "Драйвер WinDivert пока остался загружен ($($wd.Status), $($wd.FilePath)); путь обновится после перезагрузки." WARN
+    }
+}
 function Remove-InactiveRuns {
     $runsDir=Join-Path $script:EngineRoot 'runs'
     if(-not [IO.Directory]::Exists($runsDir)){return}
@@ -484,6 +547,8 @@ function Remove-InactiveRuns {
         $_.Name -cmatch '^[a-f0-9]{32}$' -and $_.Name -cne $activeId -and (([IO.File]::GetAttributes($_.FullName) -band [IO.FileAttributes]::ReparsePoint) -eq 0)
     })
     if(-not $oldRuns.Count){return}
+    $wd=Get-WinDivertInfo
+    $wdFile=if($wd -and $wd.FilePath){$wd.FilePath}else{''}
     $totalBytes=0L
     foreach($d in $oldRuns){
         $sz=(Get-ChildItem -LiteralPath $d.FullName -Recurse -File -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
@@ -493,6 +558,16 @@ function Remove-InactiveRuns {
     if(-not (Ask "Найдено $($oldRuns.Count) старых неактивных папок в runs\ (~$mb МБ). Удалить их для освобождения места?")){return}
     $removed=0
     foreach($d in $oldRuns){
+        if($wdFile){
+            try{
+                $dPrefix=([IO.Path]::GetFullPath($d.FullName).TrimEnd('\')+'\')
+                $wdFull=[IO.Path]::GetFullPath($wdFile)
+                if($wdFull.StartsWith($dPrefix,[StringComparison]::OrdinalIgnoreCase)){
+                    Say "Папка $($d.Name) пропущена: из неё сейчас загружен драйвер WinDivert ($wdFile)." WARN
+                    continue
+                }
+            }catch{}
+        }
         try{
             Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction Stop
             $removed++
@@ -677,6 +752,7 @@ function Restore-NetFix {
     try{Undo-Policies}catch{$failures.Add($_.Exception.Message)}
     $safe=$false
     try{Remove-Own; $safe=$true}catch{$failures.Add($_.Exception.Message)}
+    if($safe){try{Reset-OwnedWinDivert}catch{}}
     if($safe -and $script:State.LegacyTouched){
         try{ Resume-Previous }catch{$failures.Add($_.Exception.Message)}
     }
@@ -693,6 +769,21 @@ function Install-NetFix {
     if($script:State -and $script:State.Phase -in @('Prepared','Installing','TrialInstall','CommittingInstall','Restoring')){Restore-NetFix;Say 'Незавершённое подтверждение первой установки: возвращена исходная конфигурация.' WARN;return}
     if($script:State -and $script:State.Phase -ne 'Restored'){
         if($script:State.Phase -eq 'Active'){
+            $installedVer=[version]'0.0.0'
+            if(($script:State.PSObject.Properties.Name -contains 'AppVersion') -and $script:State.AppVersion -cmatch '^\d{1,4}\.\d{1,4}\.\d{1,4}$'){
+                $installedVer=[version]$script:State.AppVersion
+            }
+            $packVer=[version]$script:AppVersion
+            if($packVer -lt $installedVer){
+                Say "На ПК уже установлена более новая версия $installedVer (эта папка: $packVer). Откат версии через INSTALL.bat не выполняется; файлы в $script:Root оставлены без изменений." WARN
+                return
+            }
+            if($packVer -gt $installedVer -and [IO.Directory]::Exists((Join-Path $script:Base 'payload'))){
+                Say "Обнаружена активная версия $installedVer; обновляю до $packVer с сохранением профиля, списков, autohostlist и DNS..."
+                Apply-NetFixUpdate
+                Remove-InactiveRuns
+                return
+            }
             Test-Engine
             Check-File (Join-Path $script:RunDir 'active.conf') $script:Files['profiles\'+$script:State.Profile+'.conf']
             Verify-Own
@@ -784,6 +875,7 @@ function Install-NetFix {
         Save-State
         Add-Own
         if($old){Suspend-Previous}
+        Reset-OwnedWinDivert
         Start-OwnSafely demand
         $script:State.Phase='TrialInstall'
         Save-State
@@ -1425,20 +1517,51 @@ function Get-UpdateRepo {
     return $null
 }
 function Test-GitHubReleaseUri([uri]$Uri){
-    if(-not $Uri -or $Uri.Scheme -cne 'https' -or $Uri.Port -ne 443 -or $Uri.UserInfo -or $Uri.Host -cnotin @('github.com','release-assets.githubusercontent.com','objects.githubusercontent.com')){
+    if(-not $Uri -or $Uri.Scheme -cne 'https' -or $Uri.Port -ne 443 -or $Uri.UserInfo -or $Uri.Host -cnotin @('github.com','api.github.com','codeload.github.com','release-assets.githubusercontent.com','objects.githubusercontent.com')){
         throw "Недопустимый адрес загрузки: $Uri"
     }
 }
-function Invoke-GitHubDownload([uri]$Url,[string]$DestPath='',[int]$MaxRedirects=5,[int64]$MaxBytes=67108864,[int64]$ExactBytes=0,[int]$TimeoutSec=25){
+function Format-GitHubError([Exception]$Err,[uri]$Uri,[int]$TimeoutSec){
+    $hostLabel=if($Uri -and $Uri.Host){$Uri.Host}else{'github.com'}
+    $e=$Err
+    while($e){
+        if($e -is [OperationCanceledException] -or $e -is [TimeoutException]){
+            return "Тайм-аут ($TimeoutSec с) при обращении к $hostLabel."
+        }
+        if($e -is [Security.Authentication.AuthenticationException]){
+            return "Ошибка TLS при обращении к $hostLabel."
+        }
+        if($e -is [Net.Sockets.SocketException]){
+            return "Сетевая ошибка ($($e.SocketErrorCode)) при обращении к $hostLabel."
+        }
+        $e=$e.InnerException
+    }
+    $msg=if($Err){$Err.GetBaseException().Message}else{'неизвестная ошибка'}
+    return "Ошибка при обращении к ${hostLabel}: $msg"
+}
+function Invoke-GitHubDownload([uri]$Url,[string]$DestPath='',[int]$MaxRedirects=5,[int64]$MaxBytes=67108864,[int64]$ExactBytes=0,[int]$TimeoutSec=25,[string]$Accept='',[switch]$DirectOnly){
     Add-Type -AssemblyName System.Net.Http
     $saveTls=[Net.ServicePointManager]::SecurityProtocol
     try{
         $tls=[Net.SecurityProtocolType]::Tls12
         try{$tls=$tls -bor [Net.SecurityProtocolType]::Tls13}catch{}
         [Net.ServicePointManager]::SecurityProtocol=$tls
+        $proxyModes=@($false)
+        if(-not $DirectOnly){
+            try{
+                $sysProxy=[Net.WebRequest]::GetSystemWebProxy()
+                if($sysProxy -and -not $sysProxy.IsBypassed($Url)){
+                    $proxyUri=$sysProxy.GetProxy($Url)
+                    if($proxyUri -and $proxyUri.AbsoluteUri -ine $Url.AbsoluteUri){
+                        $proxyModes=@($true,$false)
+                    }
+                }
+            }catch{$proxyModes=@($false)}
+        }
         $lastErr=$null
-        foreach($useProxy in @($true,$false)){
+        foreach($useProxy in $proxyModes){
             $handler=$null;$client=$null;$resp=$null;$cancel=$null;$part=$null
+            $curUri=$Url
             try{
                 $handler=[Net.Http.HttpClientHandler]::new()
                 $handler.AllowAutoRedirect=$false
@@ -1447,8 +1570,10 @@ function Invoke-GitHubDownload([uri]$Url,[string]$DestPath='',[int]$MaxRedirects
                 $client=[Net.Http.HttpClient]::new($handler)
                 $client.Timeout=[TimeSpan]::FromSeconds($TimeoutSec)
                 $client.DefaultRequestHeaders.UserAgent.ParseAdd('NetFix-FriendPack-Updater/'+$script:AppVersion)
+                if($Accept){$client.DefaultRequestHeaders.Accept.ParseAdd($Accept)}
                 $u=$Url
                 for($hop=0;$hop -le $MaxRedirects;$hop++){
+                    $curUri=$u
                     Test-GitHubReleaseUri $u
                     $resp=$client.GetAsync($u,[Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
                     $code=[int]$resp.StatusCode
@@ -1460,12 +1585,13 @@ function Invoke-GitHubDownload([uri]$Url,[string]$DestPath='',[int]$MaxRedirects
                         }
                         $resp.Dispose();$resp=$null
                         $u=$next
+                        $curUri=$next
                         continue
                     }
                     break
                 }
                 $code=[int]$resp.StatusCode
-                if($useProxy -and $code -in @(407,502,503,504)){throw "Ошибка прокси HTTP $code"}
+                if($useProxy -and $proxyModes.Count -gt 1 -and $code -in @(407,502,503,504)){throw "Ошибка прокси HTTP $code"}
                 if($MaxRedirects -eq 0){
                     $loc=if($resp.Headers.Location){([uri]::new($u,$resp.Headers.Location)).AbsoluteUri}else{''}
                     return [pscustomobject]@{StatusCode=$code;Location=$loc;Text=$null;Bytes=0L}
@@ -1513,9 +1639,10 @@ function Invoke-GitHubDownload([uri]$Url,[string]$DestPath='',[int]$MaxRedirects
                     }
                 }finally{$ins.Dispose()}
             }catch{
-                $lastErr=$_
+                $friendly=Format-GitHubError $_.Exception $curUri $TimeoutSec
+                $lastErr=$friendly
                 if($part -and [IO.File]::Exists($part)){try{[IO.File]::Delete($part)}catch{}}
-                if(-not $useProxy){throw}
+                if(-not ($useProxy -and $proxyModes.Count -gt 1)){throw $friendly}
             }finally{
                 if($resp){$resp.Dispose()}
                 if($client){$client.Dispose()}
@@ -1528,9 +1655,27 @@ function Invoke-GitHubDownload([uri]$Url,[string]$DestPath='',[int]$MaxRedirects
         [Net.ServicePointManager]::SecurityProtocol=$saveTls
     }
 }
-function Get-NetFixLatestRelease([string]$Repo){
+function Get-GitHubTagSums([string]$Repo,[string]$Tag,[int]$TimeoutSec=12,[switch]$DirectOnly){
+    $url=[uri]("https://api.github.com/repos/$Repo/contents/SHA256SUMS.txt?ref=$Tag")
+    $resp=Invoke-GitHubDownload $url -MaxRedirects 3 -MaxBytes 262144 -TimeoutSec $TimeoutSec -Accept 'application/vnd.github+json' -DirectOnly:$DirectOnly
+    if($resp.StatusCode -ne 200){throw "Не удалось получить SHA256SUMS.txt для тега $Tag через GitHub API (HTTP $($resp.StatusCode))."}
+    $obj=$resp.Text | ConvertFrom-Json -ErrorAction Stop
+    if([string]$obj.encoding -cne 'base64' -or [string]::IsNullOrWhiteSpace([string]$obj.content)){
+        throw "Некорректный ответ GitHub API для SHA256SUMS.txt ($Tag)."
+    }
+    $rawBytes=[Convert]::FromBase64String(([string]$obj.content -replace '\s',''))
+    if($rawBytes.Length -eq 0 -or $rawBytes.Length -gt 262144){
+        throw "Недопустимый размер SHA256SUMS.txt для тега $Tag ($($rawBytes.Length) Б)."
+    }
+    $shaObj=[Security.Cryptography.SHA256]::Create()
+    try{
+        $hash=([BitConverter]::ToString($shaObj.ComputeHash($rawBytes)) -replace '-','').ToLowerInvariant()
+    }finally{$shaObj.Dispose()}
+    return [pscustomobject]@{Bytes=$rawBytes;SHA=$hash;Text=$script:Utf8.GetString($rawBytes)}
+}
+function Get-NetFixLatestRelease([string]$Repo,[version]$CurrentVersion=$null,[switch]$DirectOnly){
     $latestUrl=[uri]("https://github.com/$Repo/releases/latest")
-    $r=Invoke-GitHubDownload $latestUrl -MaxRedirects 0 -TimeoutSec 15
+    $r=Invoke-GitHubDownload $latestUrl -MaxRedirects 0 -TimeoutSec 15 -DirectOnly:$DirectOnly
     if($r.StatusCode -eq 404){throw "Репозиторий GitHub '$Repo' не найден (HTTP 404). Проверьте UPDATE-REPO.txt."}
     if($r.StatusCode -eq 200){return $null}
     if($r.StatusCode -notin @(301,302,303,307,308) -or -not $r.Location){throw "GitHub вернул неожиданный ответ HTTP $($r.StatusCode) для $Repo."}
@@ -1543,9 +1688,19 @@ function Get-NetFixLatestRelease([string]$Repo){
     $tag=$Matches[1]
     if($tag -cnotmatch '^v?(\d{1,4}\.\d{1,4}\.\d{1,4})$'){throw "Нестандартный тег релиза '$tag'. Ожидается формат v2.2.0 или 2.2.0."}
     $ver=[version]$Matches[1]
+    if($null -ne $CurrentVersion -and $ver -le $CurrentVersion){
+        return [pscustomobject]@{Repo=$Repo;Tag=$tag;Version=$ver;UpToDate=$true;Asset='';Url='';ArchiveUrl='';SHA='';SumsSHA='';Bytes=0L;Notes='';PreferArchive=$false}
+    }
+    $archiveUrl="https://github.com/$Repo/archive/refs/tags/$tag.zip"
+    $releaseJsonErr=''
+    $mResp=$null
     $manifestUrl=[uri]("https://github.com/$Repo/releases/download/$tag/release.json")
-    $mResp=Invoke-GitHubDownload $manifestUrl -MaxRedirects 5 -MaxBytes 65536 -TimeoutSec 15
-    if($mResp.StatusCode -eq 200){
+    try{
+        $mResp=Invoke-GitHubDownload $manifestUrl -MaxRedirects 5 -MaxBytes 65536 -TimeoutSec 8 -DirectOnly:$DirectOnly
+    }catch{
+        $releaseJsonErr=$_.Exception.Message
+    }
+    if($mResp -and $mResp.StatusCode -eq 200){
         $m=$mResp.Text | ConvertFrom-Json -ErrorAction Stop
         if($m.format -cne 'NetFix-Release-1'){throw 'Неподдерживаемый формат release.json.'}
         if(([string]$m.version) -cnotmatch '^\d{1,4}\.\d{1,4}\.\d{1,4}$' -or [version]$m.version -ne $ver){throw 'Версия в release.json не совпадает с тегом релиза.'}
@@ -1556,20 +1711,64 @@ function Get-NetFixLatestRelease([string]$Repo){
         if($sha -cnotmatch '^[0-9a-f]{64}$'){throw 'Неверный SHA-256 в release.json.'}
         $bytes=[int64]$m.bytes
         if($bytes -lt 1024 -or $bytes -gt 67108864){throw 'Недопустимый размер архива в release.json.'}
+        $sumsSha=''
+        if(($m.PSObject.Properties.Name -contains 'sums_sha256') -and $m.sums_sha256){
+            $sumsSha=([string]$m.sums_sha256).ToLowerInvariant()
+            if($sumsSha -cnotmatch '^[0-9a-f]{64}$'){throw 'Неверный sums_sha256 в release.json.'}
+        }
         $notes=if($m.PSObject.Properties.Name -contains 'notes' -and $m.notes){[string]$m.notes}else{''}
         $zipUrl="https://github.com/$Repo/releases/download/$tag/$asset"
-        return [pscustomobject]@{Repo=$Repo;Tag=$tag;Version=$ver;Asset=$asset;Url=$zipUrl;SHA=$sha;Bytes=$bytes;Notes=$notes}
+        return [pscustomobject]@{Repo=$Repo;Tag=$tag;Version=$ver;UpToDate=$false;Asset=$asset;Url=$zipUrl;ArchiveUrl=$archiveUrl;SHA=$sha;SumsSHA=$sumsSha;Bytes=$bytes;Notes=$notes;PreferArchive=$false}
     }
-    $fallbackName="NetFix-FriendPack-$ver.zip"
-    $shaUrl=[uri]("https://github.com/$Repo/releases/download/$tag/$fallbackName.sha256")
-    $sResp=Invoke-GitHubDownload $shaUrl -MaxRedirects 5 -MaxBytes 4096 -TimeoutSec 15
-    if($sResp.StatusCode -ne 200){throw "В релизе $tag не найден release.json или $fallbackName.sha256. Соберите релиз через tools\build-release.ps1."}
-    $firstLine=@($sResp.Text -split '\r?\n' | ForEach-Object {$_.Trim()} | Where-Object {$_}) | Select-Object -First 1
-    if(-not $firstLine -or $firstLine -notmatch '^([0-9a-fA-F]{64})\s+\*?([A-Za-z0-9._-]+\.zip)$'){throw "Неверный формат файла $fallbackName.sha256."}
-    $sha=$Matches[1].ToLowerInvariant()
-    $asset=$Matches[2]
-    $zipUrl="https://github.com/$Repo/releases/download/$tag/$asset"
-    return [pscustomobject]@{Repo=$Repo;Tag=$tag;Version=$ver;Asset=$asset;Url=$zipUrl;SHA=$sha;Bytes=0L;Notes=''}
+    if(-not $releaseJsonErr){
+        $fallbackName="NetFix-FriendPack-$ver.zip"
+        $shaUrl=[uri]("https://github.com/$Repo/releases/download/$tag/$fallbackName.sha256")
+        try{
+            $sResp=Invoke-GitHubDownload $shaUrl -MaxRedirects 5 -MaxBytes 4096 -TimeoutSec 8 -DirectOnly:$DirectOnly
+            if($sResp.StatusCode -eq 200){
+                $firstLine=@($sResp.Text -split '\r?\n' | ForEach-Object {$_.Trim()} | Where-Object {$_}) | Select-Object -First 1
+                if(-not $firstLine -or $firstLine -notmatch '^([0-9a-fA-F]{64})\s+\*?([A-Za-z0-9._-]+\.zip)$'){throw "Неверный формат файла $fallbackName.sha256."}
+                $sha=$Matches[1].ToLowerInvariant()
+                $asset=$Matches[2]
+                $zipUrl="https://github.com/$Repo/releases/download/$tag/$asset"
+                return [pscustomobject]@{Repo=$Repo;Tag=$tag;Version=$ver;UpToDate=$false;Asset=$asset;Url=$zipUrl;ArchiveUrl=$archiveUrl;SHA=$sha;SumsSHA='';Bytes=0L;Notes='';PreferArchive=$false}
+            }
+        }catch{
+            $releaseJsonErr=$_.Exception.Message
+        }
+    }
+    $apiUrl=[uri]("https://api.github.com/repos/$Repo/releases/tags/$tag")
+    $aResp=Invoke-GitHubDownload $apiUrl -MaxRedirects 3 -MaxBytes 131072 -TimeoutSec 12 -Accept 'application/vnd.github+json' -DirectOnly:$DirectOnly
+    if($aResp.StatusCode -ne 200){
+        if($releaseJsonErr){throw "$releaseJsonErr Запасная проверка через GitHub API вернула HTTP $($aResp.StatusCode)."}
+        throw "В релизе $tag не найден release.json или $fallbackName.sha256 (GitHub API: HTTP $($aResp.StatusCode))."
+    }
+    $api=$aResp.Text | ConvertFrom-Json -ErrorAction Stop
+    if($api.draft -eq $true -or $api.prerelease -eq $true){throw "Релиз $tag является черновиком или предрелизом."}
+    $notes=''
+    if($api.PSObject.Properties.Name -contains 'name' -and $api.name){
+        $notes=[string]$api.name
+    }elseif($api.PSObject.Properties.Name -contains 'body' -and $api.body){
+        $first=@([string]$api.body -split '\r?\n' | ForEach-Object {$_.Trim()} | Where-Object {$_}) | Select-Object -First 1
+        if($first){$notes=$first}
+    }
+    if($notes.Length -gt 200){$notes=$notes.Substring(0,200)}
+    $expectedAsset="NetFix-FriendPack-$ver.zip"
+    $assetUrl='';$assetBytes=0L;$assetSha=''
+    $match=@(@($api.assets) | Where-Object {$_ -and [string]$_.name -ceq $expectedAsset})
+    if($match.Count -eq 1){
+        $a=$match[0]
+        if([string]$a.browser_download_url -ceq "https://github.com/$Repo/releases/download/$tag/$expectedAsset"){
+            $assetUrl=[string]$a.browser_download_url
+        }
+        if(($a.PSObject.Properties.Name -contains 'size') -and [int64]$a.size -ge 1024 -and [int64]$a.size -le 67108864){
+            $assetBytes=[int64]$a.size
+        }
+        if(($a.PSObject.Properties.Name -contains 'digest') -and [string]$a.digest -cmatch '^sha256:([0-9a-f]{64})$'){
+            $assetSha=$Matches[1]
+        }
+    }
+    return [pscustomobject]@{Repo=$Repo;Tag=$tag;Version=$ver;UpToDate=$false;Asset=$expectedAsset;Url=$assetUrl;ArchiveUrl=$archiveUrl;SHA=$assetSha;SumsSHA='';Bytes=$assetBytes;Notes=$notes;PreferArchive=([bool]$releaseJsonErr)}
 }
 function Expand-VerifiedZip([string]$ZipPath,[string]$DestDir){
     Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -1654,6 +1853,53 @@ function Test-ExtractedReleaseDir([string]$StageDir){
     $p=Start-Process -FilePath $psExe -ArgumentList $verifyArgs -NoNewWindow -PassThru -Wait
     if($p.ExitCode -ne 0){throw "Самопроверка нового NetFix.ps1 (-Action Verify) завершилась с кодом $($p.ExitCode)."}
     return $packRoot
+}
+function Stage-VerifiedTagArchive([string]$StageDir,[string]$Repo,[string]$Tag,[version]$ExpectedVersion,[string]$ExpectedSumsSha='',[switch]$DirectOnly){
+    $topDirs=@(Get-ChildItem -LiteralPath $StageDir -Directory)
+    $topFiles=@(Get-ChildItem -LiteralPath $StageDir -File)
+    if($topDirs.Count -ne 1 -or $topFiles.Count -ne 0){throw 'Неожиданная структура архива тега GitHub.'}
+    $srcRoot=$topDirs[0].FullName
+    $srcSums=Join-Path $srcRoot 'SHA256SUMS.txt'
+    $srcScript=Join-Path $srcRoot 'scripts\NetFix.ps1'
+    if(-not [IO.File]::Exists($srcSums) -or -not [IO.File]::Exists($srcScript)){throw 'В архиве тега GitHub отсутствуют SHA256SUMS.txt или scripts\NetFix.ps1.'}
+    Assert-PlainPath $srcSums
+    Assert-PlainPath $srcScript
+    $apiSums=Get-GitHubTagSums $Repo $Tag -DirectOnly:$DirectOnly
+    if($ExpectedSumsSha -and $apiSums.SHA -cne $ExpectedSumsSha){throw 'Контрольная сумма SHA256SUMS.txt в GitHub API не совпадает с release.json.'}
+    Check-File $srcSums $apiSums.SHA
+    $cleanDir=Join-Path $StageDir '_pack'
+    [void][IO.Directory]::CreateDirectory($cleanDir)
+    $srcPrefix=([IO.Path]::GetFullPath($srcRoot).TrimEnd('\')+'\')
+    $cleanPrefix=([IO.Path]::GetFullPath($cleanDir).TrimEnd('\')+'\')
+    $listed=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $hasScript=$false
+    foreach($raw in ($apiSums.Text -split '\r?\n')){
+        $line=$raw.Trim()
+        if(-not $line){continue}
+        if($line -notmatch '^([0-9a-fA-F]{64})\s+\*?(.+)$'){throw "Некорректная строка в SHA256SUMS.txt: $line"}
+        $rel=$Matches[2].Trim().Replace('/','\')
+        if($rel.StartsWith('\') -or $rel -match '^[A-Za-z]:' -or $rel -match '(^|\\)\.\.(\\|$)' -or $rel -ieq 'SHA256SUMS.txt'){
+            throw "Небезопасный путь в SHA256SUMS.txt: $rel"
+        }
+        $srcFile=[IO.Path]::GetFullPath((Join-Path $srcRoot $rel))
+        if(-not $srcFile.StartsWith($srcPrefix,[StringComparison]::OrdinalIgnoreCase)){throw "Путь выходит за пределы архива: $rel"}
+        if(-not [IO.File]::Exists($srcFile)){throw "В архиве тега отсутствует файл из SHA256SUMS.txt: $rel"}
+        Assert-PlainPath $srcFile
+        $dstFile=[IO.Path]::GetFullPath((Join-Path $cleanDir $rel))
+        if(-not $dstFile.StartsWith($cleanPrefix,[StringComparison]::OrdinalIgnoreCase)){throw "Недопустимый путь назначения: $rel"}
+        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dstFile))
+        [IO.File]::Copy($srcFile,$dstFile,$false)
+        [void]$listed.Add($rel)
+        if($rel -ieq 'scripts\NetFix.ps1'){$hasScript=$true}
+    }
+    if(-not $hasScript -or $listed.Count -lt 10){throw 'SHA256SUMS.txt неполный или не содержит scripts\NetFix.ps1.'}
+    [IO.File]::Copy($srcSums,(Join-Path $cleanDir 'SHA256SUMS.txt'),$false)
+    $cleanScript=Join-Path $cleanDir 'scripts\NetFix.ps1'
+    $scriptText=[IO.File]::ReadAllText($cleanScript,$script:Utf8)
+    if($scriptText -notmatch '\$script:AppVersion=''(\d{1,4}\.\d{1,4}\.\d{1,4})'''){throw 'Не удалось определить версию внутри нового scripts\NetFix.ps1.'}
+    $scriptVer=[version]$Matches[1]
+    if($scriptVer -ne $ExpectedVersion){throw "Версия внутри нового NetFix.ps1 ($scriptVer) не совпадает с тегом $Tag ($ExpectedVersion)."}
+    return (Test-ExtractedReleaseDir $cleanDir)
 }
 function Copy-UserCustomizations([string]$OldRunDir){
     if(-not $OldRunDir -or -not [IO.Directory]::Exists($OldRunDir)){return}
@@ -1782,6 +2028,7 @@ function Apply-NetFixUpdate {
         Set-SvcMode $script:Svc 'demand'
         Stop-One $script:Svc
         Set-OwnImage
+        Reset-OwnedWinDivert
         Start-OwnSafely auto
     }catch{
         $switchErr=$_.Exception.Message
@@ -1794,6 +2041,7 @@ function Apply-NetFixUpdate {
             if(Assert-Owned){
                 Stop-One $script:Svc
                 Set-OwnImage
+                Reset-OwnedWinDivert
                 Set-SvcMode $script:Svc 'demand'
                 Start-OwnSafely auto
             }
@@ -1853,18 +2101,22 @@ function Invoke-NetFixUpdate([switch]$CheckOnly){
         if($stVer -gt $localVer){$localVer=$stVer}
     }
     Say "Проверяю обновления NetFix в github.com/$repo (текущая версия: $localVer)..."
-    $rel=Get-NetFixLatestRelease $repo
+    $rel=Get-NetFixLatestRelease $repo $localVer
     if(-not $rel){
         Say "В репозитории github.com/$repo пока нет опубликованных релизов."
         return
     }
-    if($rel.Version -le $localVer){
+    if($rel.UpToDate -or $rel.Version -le $localVer){
         Say "Установлена актуальная версия $localVer (последний релиз на GitHub: $($rel.Version))." OK
         return
     }
     Say "Доступна новая версия NetFix: $($rel.Version) (тег $($rel.Tag), установлена $localVer)!" WARN
     if($rel.Notes){Write-Host ("  Изменения: "+$rel.Notes)}
-    if($rel.Bytes -gt 0){Write-Host ("  Архив    : $($rel.Asset) (~$([Math]::Round($rel.Bytes/1MB,2)) МБ)")}
+    if($rel.PreferArchive){
+        Say 'Ресурс release-assets.githubusercontent.com недоступен напрямую — обновление будет скачано через архив тега (codeload.github.com) с проверкой SHA256SUMS.txt через GitHub API.'
+    }elseif($rel.Bytes -gt 0){
+        Write-Host ("  Архив    : $($rel.Asset) (~$([Math]::Round($rel.Bytes/1MB,2)) МБ)")
+    }
     if($CheckOnly){
         Say 'Запустите UPDATE.bat (или START.bat → 5 / OPTIONS.bat → 6) для обновления в 1 клик.'
         return
@@ -1879,14 +2131,37 @@ function Invoke-NetFixUpdate([switch]$CheckOnly){
     $zipPath=Join-Path $updRoot $rel.Asset
     $stageDir=Join-Path $updRoot ('staging-'+[guid]::NewGuid().ToString('N'))
     try{
-        Say "Скачиваю $($rel.Asset)..."
-        $dl=Invoke-GitHubDownload ([uri]$rel.Url) -DestPath $zipPath -MaxRedirects 5 -MaxBytes 67108864 -ExactBytes $rel.Bytes -TimeoutSec 40
-        if($dl.StatusCode -ne 200){throw "Не удалось скачать архив (HTTP $($dl.StatusCode))."}
-        Check-File $zipPath $rel.SHA
-        Say 'SHA-256 архива подтверждён. Распаковываю и проверяю целостность всех файлов...' OK
-        Expand-VerifiedZip $zipPath $stageDir
-        $packRoot=Test-ExtractedReleaseDir $stageDir
-        Say 'Все контрольные суммы (SHA256SUMS.txt), подпись драйвера и самопроверка нового NetFix.ps1 пройдены.' OK
+        $useArchive=[bool]$rel.PreferArchive
+        if(-not $useArchive -and $rel.Url -and $rel.SHA){
+            Say "Скачиваю $($rel.Asset)..."
+            try{
+                $dl=Invoke-GitHubDownload ([uri]$rel.Url) -DestPath $zipPath -MaxRedirects 5 -MaxBytes 67108864 -ExactBytes $rel.Bytes -TimeoutSec 30
+                if($dl.StatusCode -ne 200){throw "Не удалось скачать архив (HTTP $($dl.StatusCode))."}
+            }catch{
+                if([IO.File]::Exists($zipPath)){try{[IO.File]::Delete($zipPath)}catch{}}
+                Say "Загрузка архива релиза не удалась ($($_.Exception.Message)). Пробую архив тега через codeload.github.com..." WARN
+                $useArchive=$true
+            }
+            if(-not $useArchive){
+                Check-File $zipPath $rel.SHA
+                Say 'SHA-256 архива подтверждён. Распаковываю и проверяю целостность всех файлов...' OK
+            }
+        }else{
+            $useArchive=$true
+        }
+        if($useArchive){
+            Say "Скачиваю архив тега $($rel.Tag) с codeload.github.com..."
+            $dl=Invoke-GitHubDownload ([uri]$rel.ArchiveUrl) -DestPath $zipPath -MaxRedirects 5 -MaxBytes 67108864 -ExactBytes 0 -TimeoutSec 40
+            if($dl.StatusCode -ne 200){throw "Не удалось скачать архив тега (HTTP $($dl.StatusCode))."}
+            Say 'Распаковываю архив тега и сверяю SHA256SUMS.txt через GitHub API...'
+            Expand-VerifiedZip $zipPath $stageDir
+            $packRoot=Stage-VerifiedTagArchive $stageDir $repo $rel.Tag $rel.Version $rel.SumsSHA
+            Say 'Архив тега, контрольные суммы SHA256SUMS.txt (через GitHub API), подпись драйвера и самопроверка нового NetFix.ps1 пройдены.' OK
+        }else{
+            Expand-VerifiedZip $zipPath $stageDir
+            $packRoot=Test-ExtractedReleaseDir $stageDir
+            Say 'Все контрольные суммы (SHA256SUMS.txt), подпись драйвера и самопроверка нового NetFix.ps1 пройдены.' OK
+        }
         if($hasActive){
             $script:PendingUpdateExec=[pscustomobject]@{
                 Script=(Join-Path $packRoot 'scripts\NetFix.ps1')
@@ -1921,49 +2196,25 @@ function Get-UpstreamReleaseDescriptor($Metadata){
 }
 function Get-UpstreamCandidate {
     $baseVersion=[Version]'2.0.0'
-    $saveTls=[Net.ServicePointManager]::SecurityProtocol
-    $part=$null;$resp=$null;$client=$null;$cancel=$null
+    $part=$null
     try{
-        [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
-        $meta=Invoke-RestMethod -Uri 'https://api.github.com/repos/Flowseal/zapret-discord-youtube/releases/latest' -Headers @{'User-Agent'='NetFix-FriendPack-release-check';Accept='application/vnd.github+json'} -TimeoutSec 10 -MaximumRedirection 0 -ErrorAction Stop
+        $apiResp=Invoke-GitHubDownload ([uri]'https://api.github.com/repos/Flowseal/zapret-discord-youtube/releases/latest') -MaxRedirects 0 -MaxBytes 1048576 -TimeoutSec 12 -Accept 'application/vnd.github+json'
+        if($apiResp.StatusCode -ne 200){throw "GitHub API вернул HTTP $($apiResp.StatusCode) для Flowseal/zapret-discord-youtube."}
+        $meta=$apiResp.Text | ConvertFrom-Json -ErrorAction Stop
         $d=Get-UpstreamReleaseDescriptor $meta
         if($d.Version -le $baseVersion){Say ("Upstream "+$d.Version+"; новее базы $baseVersion нет.");return}
         $dir=Join-Path $script:Root 'update-candidates';Assert-PlainPath $dir
         [void][IO.Directory]::CreateDirectory($dir)
         $dest=Join-Path $dir $d.Name;Assert-PlainPath $dest
         if([IO.File]::Exists($dest)){Check-File $dest $d.SHA;Say ('Кандидат уже загружен: '+$dest);return}
-        Add-Type -AssemblyName System.Net.Http
-        $handler=[Net.Http.HttpClientHandler]::new();$handler.AllowAutoRedirect=$false;$handler.UseCookies=$false
-        $client=[Net.Http.HttpClient]::new($handler);$client.Timeout=[TimeSpan]::FromSeconds(15)
-        $part=Join-Path $dir ([guid]::NewGuid().ToString('N')+'.part');$cancel=[Threading.CancellationTokenSource]::new(30000)
-        $u=[uri]$d.Url
-        for($i=0;$i -lt 4;$i++){
-            if($u.Scheme -ne 'https' -or $u.Port -ne 443 -or $u.UserInfo -or $u.Host -notin @('github.com','release-assets.githubusercontent.com','objects.githubusercontent.com')){throw 'Редирект за пределы официального хранилища.'}
-            $resp=$client.GetAsync($u,[Net.Http.HttpCompletionOption]::ResponseHeadersRead,$cancel.Token).GetAwaiter().GetResult()
-            if([int]$resp.StatusCode -in @(301,302,303,307,308)){
-                $u=[uri]::new($u,$resp.Headers.Location);$resp.Dispose();$resp=$null;continue
-            };break
-        }
-        if(-not $resp -or [int]$resp.StatusCode -ne 200){throw 'Не удалось получить ZIP.'}
-        if($null -ne $resp.Content.Headers.ContentLength -and $resp.Content.Headers.ContentLength -ne $d.Bytes){throw 'Не совпал объявленный размер.'}
-        $ins=$resp.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
-        try{
-            $outs=[IO.File]::Open($part,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
-            try{
-                $buf=New-Object byte[] 16384;$n=0L
-                while(($take=$ins.ReadAsync($buf,0,$buf.Length,$cancel.Token).GetAwaiter().GetResult()) -gt 0){$n+=$take;if($n -gt $d.Bytes){throw 'Превышен размер ZIP.'};$outs.Write($buf,0,$take)}
-                if($n -ne $d.Bytes){throw 'Файл загружен не полностью.'}
-            }finally{$outs.Dispose()}
-        }finally{$ins.Dispose()}
+        $part=Join-Path $dir ([guid]::NewGuid().ToString('N')+'.part')
+        $dl=Invoke-GitHubDownload ([uri]$d.Url) -DestPath $part -MaxRedirects 4 -MaxBytes 33554432 -ExactBytes $d.Bytes -TimeoutSec 30
+        if($dl.StatusCode -ne 200){throw "Не удалось получить ZIP (HTTP $($dl.StatusCode))."}
         Check-File $part $d.SHA
-        [IO.File]::Move($part,$dest)
+        [IO.File]::Move($part,$dest);$part=$null
         Say ("Проверен и сохранён официальный ZIP: "+$dest+". Его совместимость с NetFix пока не проверена. Запущенная версия не менялась.") OK
     }finally{
-        if($resp){$resp.Dispose()}
-        if($client){$client.Dispose()}
-        if($cancel){$cancel.Dispose()}
         if($part -and [IO.File]::Exists($part)){[IO.File]::Delete($part)}
-        [Net.ServicePointManager]::SecurityProtocol=$saveTls
     }
 }
 
@@ -2118,6 +2369,17 @@ function Invoke-NetFixEntry {
             $ahlState=if(Get-StateAutoHostlist $script:State){'ВКЛ'}else{'ВЫКЛ'}
             $ahlCnt=@(Get-AutoHostlistDomains).Count
             Say ("Служба работает; профиль: "+$script:State.Profile+"; autohostlist: "+$ahlState+" (доменов: "+$ahlCnt+")") OK
+            $wd=Get-WinDivertInfo
+            if($wd){
+                $expectedWd=Join-Path $script:RunDir 'bin\WinDivert64.sys'
+                if($wd.FilePath -ieq $expectedWd){
+                    Say "Драйвер WinDivert: $($wd.Status) (актуальный путь: $($wd.FilePath))" OK
+                }elseif(Test-OwnedWinDivertPath $wd.FilePath){
+                    Say "Драйвер WinDivert: $($wd.Status), путь $($wd.FilePath) (хэш совместим; обновится при перезапуске/обновлении или перезагрузке)" WARN
+                }else{
+                    Say "Драйвер WinDivert: $($wd.Status), внешний путь $($wd.FilePath)" WARN
+                }
+            }
         }else{throw "Незавершённая операция ($($script:State.Phase)). Используйте UNDO."}
         if($Offline){Say 'Внешних запросов не было.';return 0}
         if(Ask 'Провести отдельную диагностику Steam Workshop / домена?'){Show-SiteDiagnostics}

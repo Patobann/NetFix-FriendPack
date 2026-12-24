@@ -114,7 +114,8 @@ try {
     # 5. Refresh $script:AppVersion and $script:Files hashes inside staged NetFix.ps1
     $stageScript = Join-Path $stagePack 'scripts\NetFix.ps1'
     $sText = [IO.File]::ReadAllText($stageScript, $utf8Bom)
-    $sText = [regex]::Replace($sText, "\`$script:AppVersion='[^']+'", "`$script:AppVersion='$Version'", 1)
+    $verRx = [regex]::new('(?m)^\$script:AppVersion=''[^'']+''')
+    $sText = $verRx.Replace($sText, [Text.RegularExpressions.MatchEvaluator]{ param($m) "`$script:AppVersion='$Version'" }, 1)
 
     $hashLines = [Collections.Generic.List[string]]::new()
     $stagePayloadRoot = Join-Path $stagePack 'payload'
@@ -128,7 +129,8 @@ try {
     $newFilesBlock = "`$script:Files=[ordered]@{`r`n" + ($hashLines -join "`r`n") + "`r`n}"
     $filesPattern = '(?s)\$script:Files=\[ordered\]@\{.*?\r?\n\}'
     if ($sText -notmatch $filesPattern) { throw 'Не найден блок $script:Files в scripts\NetFix.ps1.' }
-    $sText = [regex]::Replace($sText, $filesPattern, [Text.RegularExpressions.MatchEvaluator]{ param($m) $newFilesBlock }, 1)
+    $filesRx = [regex]::new($filesPattern)
+    $sText = $filesRx.Replace($sText, [Text.RegularExpressions.MatchEvaluator]{ param($m) $newFilesBlock }, 1)
     Write-TextStrict $stageScript $sText $true
 
     # Enforce strict encodings/line-endings on text files
@@ -194,13 +196,14 @@ try {
     Write-TextStrict $shaFile ("$zipSha  $zipName`r`n") $false
 
     $manifest = [ordered]@{
-        format  = 'NetFix-Release-1'
-        version = $Version
-        tag     = $tag
-        asset   = $zipName
-        sha256  = $zipSha
-        bytes   = $zipBytes
-        notes   = $Notes
+        format      = 'NetFix-Release-1'
+        version     = $Version
+        tag         = $tag
+        asset       = $zipName
+        sha256      = $zipSha
+        sums_sha256 = (Get-Sha256Lower $sumsPath)
+        bytes       = $zipBytes
+        notes       = $Notes
     }
     $manifestPath = Join-Path $OutDir 'release.json'
     Write-TextStrict $manifestPath (($manifest | ConvertTo-Json -Depth 4) + "`r`n") $false
