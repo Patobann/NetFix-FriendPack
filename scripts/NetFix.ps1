@@ -1117,7 +1117,7 @@ function Manage-AutoHostlist {
     }
 }
 
-$script:Resolvers=@('https://dns.google/dns-query','https://dns.quad9.net/dns-query')
+$script:Resolvers=@('https://dns.google/dns-query','https://cloudflare-dns.com/dns-query','https://dns.quad9.net/dns-query')
 $script:Question='AAABAAABAAAAAAAAA3d3dwd5b3V0dWJlA2NvbQAAAQAB'
 function Read-NetFixDnsName([byte[]]$B,[int]$Start){
     $labels=[Collections.Generic.List[string]]::new()
@@ -1383,8 +1383,8 @@ function Set-NetFixBrowser([ValidateSet('Chrome','Firefox')][string]$Browser){
     Test-UnmanagedBrowser $Browser
     Say "Это необязательная политика Windows для ВСЕХ профилей $Browser на этом домашнем ПК (в меню браузера появится надпись «управляется организацией»). Другой браузер и системный DNS не меняются."
     Write-Host 'Выберите режим защищённого DNS (DoH):'
-    Write-Host '  1. Мягкий (рекомендуется) — использует Google/Quad9, а при сбое или для локальной сети сам вернётся к обычному DNS'
-    Write-Host '  2. Строгий — только Google/Quad9 без отката (если сервер DNS недоступен, сайты в браузере не откроются)'
+    Write-Host '  1. Мягкий (рекомендуется) — использует Google/Cloudflare/Quad9, а при сбое или для локальной сети сам вернётся к обычному DNS'
+    Write-Host '  2. Строгий — только Google/Cloudflare/Quad9 без отката (если сервер DNS недоступен, сайты в браузере не откроются)'
     $modePick=Read-Host 'Номер режима (Enter = отмена)'
     $mode=switch($modePick){
         '1'{'automatic'}
@@ -1398,7 +1398,7 @@ function Set-NetFixBrowser([ValidateSet('Chrome','Firefox')][string]$Browser){
     }else{
         Say 'Будет строгий DNS поверх HTTPS. Если провайдер DNS станет недоступен, сайты могут перестать открываться. Вернуть: OPTIONS → 4, либо UNDO.' WARN
     }
-    if(-not (Ask "Проверить Google / Quad9 по HTTPS и включить $modeRu DoH для $Browser?")){return}
+    if(-not (Ask "Проверить Google / Cloudflare / Quad9 по HTTPS и включить $modeRu DoH для $Browser?")){return}
     $dns=Find-Resolver
     $spec=@(Get-PolicySpec $Browser $dns $mode)
     Test-UnmanagedBrowser $Browser
@@ -2385,12 +2385,113 @@ function Assert-ScriptMatchesInstalledVersion([string]$ActionLabel){
         }
     }
 }
+function Get-DiscordUdpTemplates {
+    $preferred=[ordered]@{
+        'bin\quic_initial_steamcommunity_com.bin' = 'Steam Community (по умолчанию)'
+        'bin\quic_initial_rutube_ru.bin'          = 'Rutube'
+        'bin\quic_initial_www_google_com_2.bin'   = 'Google #2'
+        'bin\quic_initial_www_google_com.bin'     = 'Google'
+        'bin\quic_initial_www_google_com_3.bin'   = 'Google #3'
+        'bin\stun.bin'                            = 'STUN'
+        'bin\stun2.bin'                           = 'STUN #2'
+    }
+    $extraLabels=@{
+        'bin\quic_initial_steam_chat_com.bin'  = 'Steam Chat'
+        'bin\quic_initial_steamstatic_com.bin' = 'Steam Static'
+        'bin\quic_initial_4pda_to.bin'         = '4PDA'
+        'bin\quic_initial_5ka_ru.bin'          = '5ka'
+        'bin\quic_initial_lemana_pro.bin'      = 'Lemana Pro'
+        'bin\quic_initial_tencent_com.bin'     = 'Tencent'
+    }
+    $list=[Collections.Generic.List[object]]::new()
+    foreach($k in $preferred.Keys){
+        if($script:Files.Contains($k)){
+            $list.Add([pscustomobject]@{Key=$k;Label=$preferred[$k]})
+        }
+    }
+    $rest=@($script:Files.Keys | Where-Object { ($_ -like 'bin\quic_initial_*.bin' -or $_ -like 'bin\stun*.bin') -and -not $preferred.Contains($_) } | Sort-Object)
+    foreach($k in $rest){
+        $lbl=if($extraLabels.ContainsKey($k)){$extraLabels[$k]}else{[IO.Path]::GetFileNameWithoutExtension($k)}
+        $list.Add([pscustomobject]@{Key=$k;Label=$lbl})
+    }
+    return $list.ToArray()
+}
+function Get-ActiveDiscordUdpTemplate {
+    if(-not $script:RunDir){return $null}
+    $activePath=Join-Path $script:RunDir 'bin\ACTIVE_DISCORD_UDP.bin'
+    if(-not [IO.File]::Exists($activePath)){return $null}
+    $curHash=(File-Hash $activePath).ToLowerInvariant()
+    foreach($tpl in (Get-DiscordUdpTemplates)){
+        if($script:Files[$tpl.Key] -eq $curHash){return $tpl}
+    }
+    return $null
+}
+function Set-DiscordUdpTemplate {
+    if(-not $script:State -or $script:State.Phase -ne 'Active'){throw 'Нет активной установки.'}
+    Verify-Own
+    $templates=@(Get-DiscordUdpTemplates)
+    if(-not $templates.Count){throw 'Не найдены встроенные шаблоны голоса Discord.'}
+    $curTpl=Get-ActiveDiscordUdpTemplate
+    $activePath=Join-Path $script:RunDir 'bin\ACTIVE_DISCORD_UDP.bin'
+    $curHash=if([IO.File]::Exists($activePath)){(File-Hash $activePath).ToLowerInvariant()}else{''}
+    $prevLabel=if($curTpl){$curTpl.Label}else{'пользовательский/не распознан'}
+    Write-Host ''
+    Say 'Выберите шаблон фейкового UDP-пакета для голоса Discord (ACTIVE_DISCORD_UDP.bin):'
+    for($i=0;$i -lt $templates.Count;$i++){
+        $mark=if($curTpl -and $templates[$i].Key -eq $curTpl.Key){' [активен]'}else{''}
+        Write-Host ("{0}. {1}{2}" -f ($i+1),$templates[$i].Label,$mark)
+    }
+    $sel=Read-Host 'Номер шаблона (Enter = отмена)'
+    if(-not $sel){return}
+    $idx=0
+    if(-not [int]::TryParse($sel,[ref]$idx) -or $idx -lt 1 -or $idx -gt $templates.Count){throw 'Неверный номер шаблона.'}
+    $chosen=$templates[$idx-1]
+    $targetHash=$script:Files[$chosen.Key]
+    if($curHash -eq $targetHash){Say 'Этот шаблон голоса Discord уже активен.';return}
+    $srcPath=Join-Path $script:RunDir $chosen.Key
+    Check-File $srcPath $targetHash
+    if(-not (Ask "Применить шаблон голоса Discord '$($chosen.Label)' и перезапустить службу?")){return}
+    $prevBytes=[IO.File]::ReadAllBytes($activePath)
+    $switched=$false
+    try{
+        Stop-One $script:Svc
+        [IO.File]::Copy($srcPath,$activePath,$true)
+        Check-File $activePath $targetHash
+        $switched=$true
+        Start-One $script:Svc
+        Verify-Own
+    }catch{
+        $why=$_.Exception.Message
+        if($switched){
+            try{
+                Stop-One $script:Svc
+                [IO.File]::WriteAllBytes($activePath,$prevBytes)
+                Start-One $script:Svc
+                Verify-Own
+            }catch{
+                throw "Ошибка при откате шаблона Discord: $($_.Exception.Message). Исходная причина: $why"
+            }
+        }
+        throw "Не удалось применить шаблон голоса Discord '$($chosen.Label)'. Возвращён прежний ($prevLabel). Причина: $why"
+    }
+    if(Ask "Проверьте голосовой канал в Discord (зелёный пинг, нет «Нет маршрута»). Оставить шаблон '$($chosen.Label)'?"){
+        Say "Шаблон голоса Discord сохранён: $($chosen.Label)." OK
+    }else{
+        Stop-One $script:Svc
+        [IO.File]::WriteAllBytes($activePath,$prevBytes)
+        Start-One $script:Svc
+        Verify-Own
+        Say "Шаблон не принят. Возвращён прежний: $prevLabel." WARN
+    }
+}
 function Show-Options {
     if(-not $script:State -or $script:State.Phase -ne 'Active'){throw 'Нет активной установки. Незавершённую операцию сначала отмените через UNDO.'}
     Assert-ScriptMatchesInstalledVersion 'OPTIONS.bat'
     $ahlOn=Get-StateAutoHostlist $script:State
     $ahlCnt=@(Get-AutoHostlistDomains).Count
     $ahlLabel=if($ahlOn){'ВКЛ'}else{'ВЫКЛ'}
+    $discTpl=Get-ActiveDiscordUdpTemplate
+    $discLabel=if($discTpl){$discTpl.Label}else{'не распознан'}
     $updOn=($script:State.PSObject.Properties.Name -contains 'AutoStage') -and [bool]$script:State.AutoStage
     $updLabel=if($updOn){'ВКЛ'}else{'ВЫКЛ'}
     $repoLabel=Get-UpdateRepo
@@ -2405,6 +2506,7 @@ function Show-Options {
     Say "Текущее состояние (NetFix v$script:AppVersion):"
     Write-Host "  Профиль обхода : $($script:State.Profile)$prevLabel"
     Write-Host "  Автопоиск ТСПУ : $ahlLabel (найдено сайтов: $ahlCnt)"
+    Write-Host "  Голос Discord  : $discLabel"
     Write-Host "  DNS браузеров  : $browsersLabel"
     Write-Host "  Обновления     : $updLabel | GitHub: $repoLabel"
     Write-Host ''
@@ -2413,6 +2515,7 @@ function Show-Options {
     Write-Host '8. Вернуть предыдущий профиль (быстрый откат на прошлый вариант)'
     Write-Host "9. Автопоиск заблокированных сайтов [сейчас: $ahlLabel] (сам добавляет домены при блокировке ТСПУ)"
     Write-Host '10. Списки сайтов: посмотреть/очистить автосписок, добавить сайт в обход или в исключения'
+    Write-Host "12. Шаблон голоса Discord UDP [сейчас: $discLabel] (при «Нет маршрута» / «Подключение RTC»)"
     Write-Host ''
     Write-Host '--- Защищённый DNS в браузерах (если провайдер блокирует сайты по DNS) ---'
     Write-Host '2. Включить защищённый DNS (DoH) в Google Chrome (мягкий или строгий режим)'
@@ -2445,6 +2548,7 @@ function Show-Options {
         '9'{$target=-not $ahlOn;$prompt=if($target){'Включить автопоиск заблокированных сайтов (autohostlist) и перезапустить службу?'}else{'Выключить автопоиск заблокированных сайтов (autohostlist) и перезапустить службу?'};if(Ask $prompt){Set-AutoHostlist $target}}
         '10'{Manage-AutoHostlist}
         '11'{Get-UpstreamCandidate}
+        '12'{Set-DiscordUdpTemplate}
         ''{return}
         default{throw 'Неверный пункт меню.'}
     }
