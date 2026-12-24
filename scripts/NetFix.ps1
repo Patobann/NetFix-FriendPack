@@ -551,7 +551,7 @@ function Reset-OwnedWinDivert {
         Say "Драйвер WinDivert пока остался загружен ($($wd.Status), $($wd.FilePath)); путь обновится после перезагрузки." WARN
     }
 }
-function Remove-InactiveRuns {
+function Remove-InactiveRuns([switch]$Silent) {
     $runsDir=Join-Path $script:EngineRoot 'runs'
     if(-not [IO.Directory]::Exists($runsDir)){return}
     Assert-PlainPath $runsDir
@@ -568,7 +568,7 @@ function Remove-InactiveRuns {
         if($sz){$totalBytes+=[int64]$sz}
     }
     $mb=[Math]::Round($totalBytes/1MB,1)
-    if(-not (Ask "Найдено $($oldRuns.Count) старых неактивных папок в runs\ (~$mb МБ). Удалить их для освобождения места?")){return}
+    if(-not $Silent -and -not (Ask "Найдено $($oldRuns.Count) старых неактивных папок в runs\ (~$mb МБ). Удалить их для освобождения места?")){return}
     $removed=0
     foreach($d in $oldRuns){
         if($wdFile){
@@ -588,7 +588,9 @@ function Remove-InactiveRuns {
             Say "Не удалось удалить $($d.Name): $($_.Exception.Message)" WARN
         }
     }
-    Say "Удалено старых папок в runs\: $removed из $($oldRuns.Count)." OK
+    if($removed -gt 0 -or -not $Silent){
+        Say "Удалено старых папок в runs\: $removed из $($oldRuns.Count)." OK
+    }
 }
 function Copy-Engine([switch]$SkipRescueSync) {
     if(Test-Path -LiteralPath $script:RunDir){throw 'Каталог для этой установки уже существует.'}
@@ -1967,6 +1969,16 @@ function Copy-UserCustomizations([string]$OldRunDir){
             Check-File $dstBlob $h
         }
     }
+    $oldBefore=Join-Path $OldRunDir 'before.json'
+    $newBefore=Join-Path $script:RunDir 'before.json'
+    if([IO.File]::Exists($oldBefore) -and -not [IO.File]::Exists($newBefore)){
+        try{
+            Assert-PlainPath $oldBefore
+            if((Get-Item -LiteralPath $oldBefore).Length -le 2097152){
+                [IO.File]::Copy($oldBefore,$newBefore,$false)
+            }
+        }catch{}
+    }
     Say "Пользовательские списки и autohostlist перенесены (доп. строк: $added)." OK
 }
 function Sync-PackFolder([string]$TargetBase){
@@ -2115,7 +2127,7 @@ function Apply-NetFixUpdate {
     [void](Sync-RescueFiles)
     if($SyncBase){Sync-PackFolder $SyncBase}
     Say "NetFix успешно обновлён до версии $script:AppVersion! Профиль ($targetProfile), autohostlist, списки и DNS браузеров сохранены." OK
-    Remove-InactiveRuns
+    Remove-InactiveRuns -Silent
 }
 function Repair-PendingUpdate {
     if(-not $script:State -or $script:State.Phase -ne 'Updating'){return}
