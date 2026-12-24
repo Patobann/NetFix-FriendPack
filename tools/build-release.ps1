@@ -133,10 +133,17 @@ try {
     $sText = $filesRx.Replace($sText, [Text.RegularExpressions.MatchEvaluator]{ param($m) $newFilesBlock }, 1)
     Write-TextStrict $stageScript $sText $true
 
-    # Enforce strict encodings/line-endings on text files
+    # Enforce strict encodings/line-endings and sync version labels on .bat files
+    $titleVerRx = [regex]::new('(?m)^(title NetFix FriendPack )\d+(?:\.\d+){1,2}( - .+)$')
+    $headerVerRx = [regex]::new('(?m)^(echo NetFix FriendPack )\d+(?:\.\d+){1,2}( / .+)$')
     foreach ($bat in @('START.bat','INSTALL.bat','CHECK.bat','OPTIONS.bat','UPDATE.bat','UNDO.bat')) {
         $bp = Join-Path $stagePack $bat
-        Write-TextStrict $bp ([IO.File]::ReadAllText($bp, $utf8NoBom)) $false
+        $bText = [IO.File]::ReadAllText($bp, $utf8NoBom)
+        $bText = $titleVerRx.Replace($bText, [Text.RegularExpressions.MatchEvaluator]{ param($m) $m.Groups[1].Value + $Version + $m.Groups[2].Value })
+        if ($bat -eq 'START.bat') {
+            $bText = $headerVerRx.Replace($bText, [Text.RegularExpressions.MatchEvaluator]{ param($m) $m.Groups[1].Value + $Version + $m.Groups[2].Value })
+        }
+        Write-TextStrict $bp $bText $false
     }
     Write-TextStrict (Join-Path $stagePack 'README.txt') ([IO.File]::ReadAllText((Join-Path $stagePack 'README.txt'), $utf8Bom)) $true
 

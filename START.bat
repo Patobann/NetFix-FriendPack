@@ -5,7 +5,7 @@ set "BASE=%~dp0"
 if exist "%TEMP%" (cd /d "%TEMP%") else if exist "%SystemRoot%\Temp" (cd /d "%SystemRoot%\Temp")
 :menu
 cls
-echo NetFix FriendPack 2.1 / Zapret 2.0.0 (Windows x64)
+echo NetFix FriendPack 2.1.3 / Zapret 2.0.0 (Windows x64)
 echo [1] Установить обход (или проверить установленную службу)
 echo [2] Проверить работу обхода и доступность сайтов
 echo [3] Настройки (профиль, автопоиск ТСПУ, DNS браузеров, обновления)

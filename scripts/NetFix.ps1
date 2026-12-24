@@ -6,7 +6,7 @@ param(
     [string]$SyncBase=''
 )
 $ErrorActionPreference='Stop'
-$script:AppVersion='2.1.2'
+$script:AppVersion='2.1.3'
 $script:Base=Split-Path -Parent $PSScriptRoot
 $script:Self=$PSCommandPath
 $script:Root=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'NetFix FriendPack 2'
@@ -19,6 +19,7 @@ $script:State=$null
 $script:PendingUpdateExec=$null
 $script:DelegatedToElevated=$false
 $script:Utf8=[Text.UTF8Encoding]::new($false)
+$script:Utf8Bom=[Text.UTF8Encoding]::new($true)
 $script:Files=[ordered]@{
     'bin\ACTIVE_DISCORD_UDP.bin' = '2fe18b3bd20807d36704d0b072092ee49ae84edca907a4420ab9a0f0f28fddcf'
     'bin\ACTIVE_GAME_UDP.bin' = 'e065870cb0d13152e6132807bbf42218a9e7cd8d96f5602b61674cc540f3a56e'
@@ -96,12 +97,21 @@ $script:Profiles=@('Hybrid','ALT2','General')+@($Files.Keys | Where-Object { $_ 
 $script:RunDir=$null
 $script:LogFile=$null
 
+function Write-NetFixLog([string]$Line){
+    if(-not $script:LogFile){return}
+    try{
+        $payload=$Line+[Environment]::NewLine
+        if(-not [IO.File]::Exists($script:LogFile) -or (Get-Item -LiteralPath $script:LogFile).Length -eq 0){
+            [IO.File]::WriteAllText($script:LogFile,$payload,$script:Utf8Bom)
+        }else{
+            [IO.File]::AppendAllText($script:LogFile,$payload,$script:Utf8)
+        }
+    }catch{ Write-Host 'Журнал недоступен.' -ForegroundColor Yellow }
+}
 function Say([string]$Text,[string]$Kind='INFO'){
     $color=switch($Kind){'OK'{'Green'} 'FAIL'{'Red'} 'WARN'{'Yellow'} default{'Cyan'}}
     Write-Host "[$Kind] $Text" -ForegroundColor $color
-    if($script:LogFile){
-        try{ [IO.File]::AppendAllText($script:LogFile,((Get-Date -Format s)+' ['+$Kind+'] '+$Text+[Environment]::NewLine),$script:Utf8) }catch{ Write-Host 'Журнал недоступен.' -ForegroundColor Yellow }
-    }
+    Write-NetFixLog ((Get-Date -Format s)+' ['+$Kind+'] '+$Text)
 }
 function Ask([string]$Text) {
     $reply=Read-Host ($Text+' [Y/Д = да, Enter = нет]')
@@ -675,7 +685,7 @@ function Test-Profile([string]$Name,$AutoHostlist=$null){
         if(-not $proc.WaitForExit(20000)){
             if(-not $proc.HasExited){$proc.Kill()}
             if($script:LogFile){
-                try{ [IO.File]::AppendAllText($script:LogFile,((Get-Date -Format s)+" [WINWS2] $Name TIMEOUT (20s)"+[Environment]::NewLine),$script:Utf8) }catch{ Write-Host 'Журнал недоступен.' -ForegroundColor Yellow }
+                Write-NetFixLog ((Get-Date -Format s)+" [WINWS2] $Name TIMEOUT (20s)")
             }
             throw 'Проверка конфигурации не завершилась за 20 секунд.'
         }
@@ -685,7 +695,7 @@ function Test-Profile([string]$Name,$AutoHostlist=$null){
         if($proc.ExitCode -ne 0){
             $combined=(@($stderr,$stdout) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) -join [Environment]::NewLine
             if($script:LogFile -and $combined){
-                try{ [IO.File]::AppendAllText($script:LogFile,((Get-Date -Format s)+" [WINWS2] $Name (exit $($proc.ExitCode)):"+[Environment]::NewLine+$combined.Trim()+[Environment]::NewLine),$script:Utf8) }catch{ Write-Host 'Журнал недоступен.' -ForegroundColor Yellow }
+                Write-NetFixLog ((Get-Date -Format s)+" [WINWS2] $Name (exit $($proc.ExitCode)):"+[Environment]::NewLine+$combined.Trim())
             }
             $errLines=@($stderr -split '\r?\n' | ForEach-Object {$_.Trim()} | Where-Object {$_})
             $outLines=@($stdout -split '\r?\n' | ForEach-Object {$_.Trim()} | Where-Object {$_ -and $_ -notmatch '^github version '})
@@ -1971,13 +1981,29 @@ function Sync-PackFolder([string]$TargetBase){
         Assert-PlainPath $dstFull
         $sumsPath=Join-Path $srcFull 'SHA256SUMS.txt'
         if(-not [IO.File]::Exists($sumsPath)){return}
+        $dstSums=Join-Path $dstFull 'SHA256SUMS.txt'
+        $dstPrefix=$dstFull+'\'
+        $oldListed=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        if([IO.File]::Exists($dstSums)){
+            foreach($raw in [IO.File]::ReadAllLines($dstSums,$script:Utf8)){
+                $line=$raw.Trim()
+                if(-not $line -or $line -notmatch '^([0-9a-fA-F]{64})\s+\*?(.+)$'){continue}
+                $rel=$Matches[2].Trim().Replace('/','\')
+                if($rel.StartsWith('\') -or $rel -match '^[A-Za-z]:' -or $rel -match '(^|\\)\.\.(\\|$)' -or $rel -ieq 'SHA256SUMS.txt'){continue}
+                [void]$oldListed.Add($rel)
+            }
+        }
+        $newListed=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
         $count=0
         foreach($raw in [IO.File]::ReadAllLines($sumsPath,$script:Utf8)){
             $line=$raw.Trim()
             if(-not $line -or $line -notmatch '^([0-9a-fA-F]{64})\s+\*?(.+)$'){continue}
             $rel=$Matches[2].Trim().Replace('/','\')
+            if($rel.StartsWith('\') -or $rel -match '^[A-Za-z]:' -or $rel -match '(^|\\)\.\.(\\|$)' -or $rel -ieq 'SHA256SUMS.txt'){continue}
+            [void]$newListed.Add($rel)
             $from=Join-Path $srcFull $rel
-            $to=Join-Path $dstFull $rel
+            $to=[IO.Path]::GetFullPath((Join-Path $dstFull $rel))
+            if(-not $to.StartsWith($dstPrefix,[StringComparison]::OrdinalIgnoreCase)){continue}
             if(-not [IO.File]::Exists($from)){continue}
             Assert-PlainPath $to
             [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($to))
@@ -1988,9 +2014,29 @@ function Sync-PackFolder([string]$TargetBase){
                 $count++
             }
         }
-        $dstSums=Join-Path $dstFull 'SHA256SUMS.txt'
         [IO.File]::Copy($sumsPath,$dstSums,$true)
-        if($count -gt 0){Say "Папка запуска ($dstFull) также обновлена ($count файлов)." OK}
+        $removed=0
+        foreach($oldRel in $oldListed){
+            if($newListed.Contains($oldRel)){continue}
+            $stale=[IO.Path]::GetFullPath((Join-Path $dstFull $oldRel))
+            if(-not $stale.StartsWith($dstPrefix,[StringComparison]::OrdinalIgnoreCase)){continue}
+            if([IO.File]::Exists($stale)){
+                Assert-PlainPath $stale
+                [IO.File]::Delete($stale)
+                $removed++
+                $parentDir=[IO.Path]::GetDirectoryName($stale)
+                while($parentDir -and $parentDir.Length -gt $dstFull.Length -and $parentDir.StartsWith($dstPrefix,[StringComparison]::OrdinalIgnoreCase)){
+                    if([IO.Directory]::Exists($parentDir) -and @(Get-ChildItem -LiteralPath $parentDir -Force -ErrorAction SilentlyContinue).Count -eq 0){
+                        [IO.Directory]::Delete($parentDir,$false)
+                        $parentDir=[IO.Path]::GetDirectoryName($parentDir)
+                    }else{break}
+                }
+            }
+        }
+        if($count -gt 0 -or $removed -gt 0){
+            $rmText=if($removed -gt 0){", удалено устаревших: $removed"}else{''}
+            Say "Папка запуска ($dstFull) также обновлена ($count файлов$rmText)." OK
+        }
     }catch{
         Say ("Не удалось обновить папку запуска ($TargetBase): $($_.Exception.Message). Рабочая служба в $script:Root уже обновлена.") WARN
     }
@@ -2229,7 +2275,15 @@ function Get-UpstreamCandidate {
         $dest=Join-Path $dir $d.Name;Assert-PlainPath $dest
         if([IO.File]::Exists($dest)){Check-File $dest $d.SHA;Say ('Кандидат уже загружен: '+$dest);return}
         $part=Join-Path $dir ([guid]::NewGuid().ToString('N')+'.part')
-        $dl=Invoke-GitHubDownload ([uri]$d.Url) -DestPath $part -MaxRedirects 4 -MaxBytes 33554432 -ExactBytes $d.Bytes -TimeoutSec 30
+        try{
+            $dl=Invoke-GitHubDownload ([uri]$d.Url) -DestPath $part -MaxRedirects 4 -MaxBytes 33554432 -ExactBytes $d.Bytes -TimeoutSec 30
+        }catch{
+            $errMsg=$_.Exception.Message
+            if($errMsg -match 'release-assets\.githubusercontent\.com|objects\.githubusercontent\.com'){
+                throw "$errMsg Оригинальный архив Flowseal загружается с release-assets.githubusercontent.com; если хост недоступен напрямую, включите VPN/прокси или скачайте релиз вручную с GitHub."
+            }
+            throw
+        }
         if($dl.StatusCode -ne 200){throw "Не удалось получить ZIP (HTTP $($dl.StatusCode))."}
         Check-File $part $d.SHA
         [IO.File]::Move($part,$dest);$part=$null
