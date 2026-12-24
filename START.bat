@@ -1,6 +1,8 @@
 @echo off
 setlocal DisableDelayedExpansion
 chcp 65001 >nul
+set "BASE=%~dp0"
+if exist "%TEMP%" (cd /d "%TEMP%") else if exist "%SystemRoot%\Temp" (cd /d "%SystemRoot%\Temp")
 :menu
 cls
 echo NetFix FriendPack 2.1 / Zapret 2.0.0 (Windows x64)
@@ -19,17 +21,17 @@ if "%pick%"=="4" goto undo
 if "%pick%"=="5" goto upd
 exit /b 0
 :ins
-call "%~dp0INSTALL.bat"
+call "%BASE%INSTALL.bat"
 goto menu
 :chk
-call "%~dp0CHECK.bat"
+call "%BASE%CHECK.bat"
 goto menu
 :opts
-call "%~dp0OPTIONS.bat"
+call "%BASE%OPTIONS.bat"
 goto menu
 :undo
-call "%~dp0UNDO.bat"
+call "%BASE%UNDO.bat"
 goto menu
 :upd
-call "%~dp0UPDATE.bat"
+call "%BASE%UPDATE.bat"
 goto menu

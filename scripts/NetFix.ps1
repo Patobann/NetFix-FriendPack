@@ -2,11 +2,11 @@
 [CmdletBinding()]
 param(
     [ValidateSet('Install','Check','Options','Undo','Verify','Update','ApplyUpdate')][string]$Action='Check',
-    [switch]$ElevatedWindow, [switch]$Offline,
+    [switch]$ElevatedWindow, [switch]$Interactive, [switch]$Offline,
     [string]$SyncBase=''
 )
 $ErrorActionPreference='Stop'
-$script:AppVersion='2.1.1'
+$script:AppVersion='2.1.2'
 $script:Base=Split-Path -Parent $PSScriptRoot
 $script:Self=$PSCommandPath
 $script:Root=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'NetFix FriendPack 2'
@@ -17,6 +17,7 @@ $script:Svc='NetFixFriendPack2'
 $script:Legacy='zapret'
 $script:State=$null
 $script:PendingUpdateExec=$null
+$script:DelegatedToElevated=$false
 $script:Utf8=[Text.UTF8Encoding]::new($false)
 $script:Files=[ordered]@{
     'bin\ACTIVE_DISCORD_UDP.bin' = '2fe18b3bd20807d36704d0b072092ee49ae84edca907a4420ab9a0f0f28fddcf'
@@ -266,10 +267,12 @@ function Get-ProfileArgs([string]$Name,[bool]$AutoHostlist=$false,[switch]$ForDr
     $argsText=($argsText -replace '"\.\./','"')
     if($AutoHostlist){
         if($argsText -notmatch '--wf-tcp-in='){
-            $argsText=[regex]::Replace($argsText,'--wf-tcp-out=\S+',{param($m) $m.Value+' --wf-tcp-in=80,443'},1)
+            $tcpOutRx=[regex]::new('--wf-tcp-out=\S+')
+            $argsText=$tcpOutRx.Replace($argsText,[Text.RegularExpressions.MatchEvaluator]{param($m) $m.Value+' --wf-tcp-in=80,443'},1)
         }
         if($argsText -notmatch '--wf-udp-in='){
-            $argsText=[regex]::Replace($argsText,'--wf-udp-out=\S+',{param($m) $m.Value+' --wf-udp-in=443'},1)
+            $udpOutRx=[regex]::new('--wf-udp-out=\S+')
+            $argsText=$udpOutRx.Replace($argsText,[Text.RegularExpressions.MatchEvaluator]{param($m) $m.Value+' --wf-udp-in=443'},1)
         }
         if($WithDebugLog -and -not $ForDryRun){
             $argsText=$chdirOpt+' --hostlist-auto-debug="lists/autohostlist-debug.log"'+$argsText.Substring($chdirOpt.Length)
@@ -577,7 +580,7 @@ function Remove-InactiveRuns {
     }
     Say "Удалено старых папок в runs\: $removed из $($oldRuns.Count)." OK
 }
-function Copy-Engine {
+function Copy-Engine([switch]$SkipRescueSync) {
     if(Test-Path -LiteralPath $script:RunDir){throw 'Каталог для этой установки уже существует.'}
     foreach($key in $script:Files.Keys){
         $dst=Join-Path $script:RunDir $key
@@ -586,7 +589,7 @@ function Copy-Engine {
         Check-File $dst $script:Files[$key]
     }
     $script:LogFile=Join-Path $script:RunDir 'netfix.log'
-    [void](Sync-RescueFiles)
+    if(-not $SkipRescueSync){[void](Sync-RescueFiles)}
 }
 function Merge-PreviousLists($Previous){
     if(-not $Previous){ return }
@@ -604,8 +607,8 @@ function Merge-PreviousLists($Previous){
         $lines=[Collections.Generic.List[string]]::new()
         foreach($file in @($dst,$old)){
             foreach($text in [IO.File]::ReadAllLines($file)){
-                $line=$text.Trim()
-                if(-not $line -or $line.StartsWith('#') -or $seen.ContainsKey($line)){ continue }
+                $line=($text -replace '\s*#.*$','').Trim()
+                if(-not $line -or $seen.ContainsKey($line)){ continue }
                 if($file -eq $old){
                     if($name -like 'ipset-*'){
                         if($line -notmatch '^[0-9a-f:.]+(?:/[0-9]{1,3})?$'){throw "Неизвестный формат IP в $name. Список не заменён."}
@@ -781,7 +784,6 @@ function Install-NetFix {
             if($packVer -gt $installedVer -and [IO.Directory]::Exists((Join-Path $script:Base 'payload'))){
                 Say "Обнаружена активная версия $installedVer; обновляю до $packVer с сохранением профиля, списков, autohostlist и DNS..."
                 Apply-NetFixUpdate
-                Remove-InactiveRuns
                 return
             }
             Test-Engine
@@ -1197,7 +1199,9 @@ function Invoke-WebProbe([uri]$Address,[switch]$Dns){
     $code=0
     $saveTls=[Net.ServicePointManager]::SecurityProtocol
     try{
-        [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
+        $tls=[Net.SecurityProtocolType]::Tls12
+        try{$tls=$tls -bor [Net.SecurityProtocolType]::Tls13}catch{}
+        [Net.ServicePointManager]::SecurityProtocol=$tls
         if($Dns){$client.DefaultRequestHeaders.Accept.ParseAdd('application/dns-message')}
         $nextUri=$Address
         for($step=0;$step -lt 4;$step++){
@@ -1918,8 +1922,8 @@ function Copy-UserCustomizations([string]$OldRunDir){
         foreach($file in @($dst,$old)){
             if(-not [IO.File]::Exists($file)){continue}
             foreach($text in [IO.File]::ReadAllLines($file,$script:Utf8)){
-                $line=$text.Trim()
-                if(-not $line -or $line.StartsWith('#') -or $seen.ContainsKey($line)){continue}
+                $line=($text -replace '\s*#.*$','').Trim()
+                if(-not $line -or $seen.ContainsKey($line)){continue}
                 if($file -eq $old){
                     if($name -like 'ipset-*'){
                         if($line -notmatch '^[0-9a-f:.]+(?:/[0-9]{1,3})?$'){continue}
@@ -1936,7 +1940,7 @@ function Copy-UserCustomizations([string]$OldRunDir){
     $newAhl=Get-AutoHostlistPath
     if([IO.File]::Exists($oldAhl) -and (Get-Item -LiteralPath $oldAhl).Length -le 2097152){
         Assert-PlainPath $oldAhl
-        $ahlLines=@([IO.File]::ReadAllLines($oldAhl,$script:Utf8) | ForEach-Object {$_.Trim()} | Where-Object {$_ -and -not $_.StartsWith('#') -and $_ -match '^\^?[a-z0-9._-]{1,253}$'} | Select-Object -Unique)
+        $ahlLines=@([IO.File]::ReadAllLines($oldAhl,$script:Utf8) | ForEach-Object {($_ -replace '\s*#.*$','').Trim()} | Where-Object {$_ -and $_ -match '^\^?[a-z0-9._-]{1,253}$'} | Select-Object -Unique)
         $ahlText=if($ahlLines.Count){($ahlLines -join [Environment]::NewLine)+[Environment]::NewLine}else{''}
         [IO.File]::WriteAllText($newAhl,$ahlText,$script:Utf8)
     }elseif(-not [IO.File]::Exists($newAhl)){
@@ -2008,7 +2012,7 @@ function Apply-NetFixUpdate {
     $newRunDir=Join-Path (Join-Path $script:EngineRoot 'runs') $newId
     try{
         Use-Run $newId
-        Copy-Engine
+        Copy-Engine -SkipRescueSync
         Copy-UserCustomizations $oldRunDir
         Test-Profile $targetProfile $oldAhl
         Set-ActiveProfile $targetProfile $oldAhl
@@ -2065,6 +2069,7 @@ function Apply-NetFixUpdate {
     [void](Sync-RescueFiles)
     if($SyncBase){Sync-PackFolder $SyncBase}
     Say "NetFix успешно обновлён до версии $script:AppVersion! Профиль ($targetProfile), autohostlist, списки и DNS браузеров сохранены." OK
+    Remove-InactiveRuns
 }
 function Repair-PendingUpdate {
     if(-not $script:State -or $script:State.Phase -ne 'Updating'){return}
@@ -2075,6 +2080,7 @@ function Repair-PendingUpdate {
     Set-SvcMode $script:Svc 'demand'
     Stop-One $script:Svc
     Set-OwnImage
+    Reset-OwnedWinDivert
     Start-OwnSafely auto
     $script:State.Pending=''
     $script:State | Add-Member -NotePropertyName PendingRunId -NotePropertyValue '' -Force
@@ -2082,7 +2088,22 @@ function Repair-PendingUpdate {
     Save-State
     if($pendId -cmatch '^[a-f0-9]{32}$' -and $pendId -cne $script:State.Id){
         $pendDir=Join-Path (Join-Path $script:EngineRoot 'runs') $pendId
-        if([IO.Directory]::Exists($pendDir)){try{Remove-Item -LiteralPath $pendDir -Recurse -Force -ErrorAction Stop}catch{}}
+        if([IO.Directory]::Exists($pendDir)){
+            $wd=Get-WinDivertInfo
+            $skipPend=$false
+            if($wd -and $wd.FilePath){
+                try{
+                    $pPrefix=([IO.Path]::GetFullPath($pendDir).TrimEnd('\')+'\')
+                    if(([IO.Path]::GetFullPath($wd.FilePath)).StartsWith($pPrefix,[StringComparison]::OrdinalIgnoreCase)){
+                        Say "Папка прерванного обновления $pendId оставлена: из неё сейчас загружен драйвер WinDivert ($($wd.FilePath))." WARN
+                        $skipPend=$true
+                    }
+                }catch{}
+            }
+            if(-not $skipPend){
+                try{Remove-Item -LiteralPath $pendDir -Recurse -Force -ErrorAction Stop}catch{}
+            }
+        }
     }
     Say "Прерванное обновление отменено. Восстановлена прежняя рабочая версия ($($script:State.Profile))." OK
 }
@@ -2288,8 +2309,19 @@ function Confirm-ProfileTrial($Before){
 }
 
 
+function Assert-ScriptMatchesInstalledVersion([string]$ActionLabel){
+    if(-not $script:State -or $script:State.Phase -ne 'Active'){return}
+    if(($script:State.PSObject.Properties.Name -contains 'AppVersion') -and $script:State.AppVersion -cmatch '^\d{1,4}\.\d{1,4}\.\d{1,4}$'){
+        $installedVer=[version]$script:State.AppVersion
+        $scriptVer=[version]$script:AppVersion
+        if($scriptVer -ne $installedVer){
+            throw "Запущен $ActionLabel от версии $script:AppVersion, но на ПК установлена версия $installedVer. Запустите скрипт из $script:Root (или обновите установку через INSTALL.bat более новой версии)."
+        }
+    }
+}
 function Show-Options {
     if(-not $script:State -or $script:State.Phase -ne 'Active'){throw 'Нет активной установки. Незавершённую операцию сначала отмените через UNDO.'}
+    Assert-ScriptMatchesInstalledVersion 'OPTIONS.bat'
     $ahlOn=Get-StateAutoHostlist $script:State
     $ahlCnt=@(Get-AutoHostlistDomains).Count
     $ahlLabel=if($ahlOn){'ВКЛ'}else{'ВЫКЛ'}
@@ -2360,6 +2392,7 @@ function Invoke-NetFixEntry {
         if(-not $script:State -or $script:State.Phase -eq 'Restored'){
             Say 'Активная установка 2.1 не найдена. Это не результат проверки сайтов.' WARN
         }elseif($script:State.Phase -eq 'Active'){
+            Assert-ScriptMatchesInstalledVersion 'CHECK.bat'
             Test-Engine; Verify-Own
             Check-File (Join-Path $script:RunDir 'active.conf') $script:Files['profiles\'+$script:State.Profile+'.conf']
             if((Read-Svc $script:Svc).Image -ceq (Get-OwnImage)){
@@ -2394,7 +2427,7 @@ function Invoke-NetFixEntry {
         $exe=Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
         $arguments='-NoLogo -NoProfile -ExecutionPolicy Bypass -File "'+$PSCommandPath+'" -Action '+$Action+' -ElevatedWindow'
         if($Offline){$arguments+=' -Offline'}
-        try{$child=Start-Process -FilePath $exe -ArgumentList $arguments -Verb RunAs -PassThru -Wait -WindowStyle Normal;return $child.ExitCode} catch{throw 'Отменён или недоступен запрос Windows на повышение прав; система не изменена.'}
+        try{$child=Start-Process -FilePath $exe -ArgumentList $arguments -Verb RunAs -PassThru -Wait -WindowStyle Normal;$script:DelegatedToElevated=$true;return $child.ExitCode} catch{throw 'Отменён или недоступен запрос Windows на повышение прав; система не изменена.'}
     }
     if($Action -in @('Install','ApplyUpdate')){ Test-Extracted; Assert-PlainPath $script:Base }
     Assert-PlainPath $script:Root
@@ -2421,7 +2454,16 @@ function Invoke-NetFixEntry {
             'ApplyUpdate'{Apply-NetFixUpdate}
         }
         if(-not $Offline -and -not $script:PendingUpdateExec -and $Action -in @('Install','Options') -and $script:State -and $script:State.Phase -eq 'Active' -and $script:State.AutoStage){
-            $today=(Get-Date).ToUniversalTime().ToString('yyyy-MM-dd');if($script:State.StageDay -ne $today){$script:State|Add-Member -NotePropertyName StageDay -NotePropertyValue $today -Force;Save-State;try{if(Get-UpdateRepo){Invoke-NetFixUpdate -CheckOnly}else{Get-UpstreamCandidate}}catch{Say ('Проверка обновлений не удалась. Рабочая версия не менялась. '+$_.Exception.Message) WARN}}
+            $today=(Get-Date).ToUniversalTime().ToString('yyyy-MM-dd')
+            if($script:State.StageDay -ne $today){
+                try{
+                    if(Get-UpdateRepo){Invoke-NetFixUpdate -CheckOnly}else{Get-UpstreamCandidate}
+                    $script:State|Add-Member -NotePropertyName StageDay -NotePropertyValue $today -Force
+                    Save-State
+                }catch{
+                    Say ('Проверка обновлений не удалась. Рабочая версия не менялась. '+$_.Exception.Message) WARN
+                }
+            }
         }
     }finally{if($held){$gate.ReleaseMutex();$held=$false};$gate.Dispose()}
     if($script:PendingUpdateExec){
@@ -2441,11 +2483,11 @@ function Invoke-NetFixEntry {
 }
 try{
     $rc=Invoke-NetFixEntry
-    if($ElevatedWindow){[void](Read-Host 'Enter для закрытия')}
+    if($ElevatedWindow -or ($Interactive -and -not $script:DelegatedToElevated)){[void](Read-Host 'Enter для закрытия')}
     exit [int]$rc
 }catch{
     Say $_.Exception.Message FAIL
-    if($ElevatedWindow){[void](Read-Host 'Enter для закрытия')}
+    if($ElevatedWindow -or ($Interactive -and -not $script:DelegatedToElevated)){[void](Read-Host 'Enter для закрытия')}
     exit 1
 }
 

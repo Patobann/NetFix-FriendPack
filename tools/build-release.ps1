@@ -31,7 +31,7 @@ if (-not [IO.File]::Exists($scriptPath)) { throw "Не найден $scriptPath"
 # 1. Determine version
 $psText = [IO.File]::ReadAllText($scriptPath, $utf8Bom)
 if (-not $Version) {
-    if ($psText -match "\`$script:AppVersion='(\d{1,4}\.\d{1,4}\.\d{1,4})'") {
+    if ($psText -match '(?m)^\$script:AppVersion=''(\d{1,4}\.\d{1,4}\.\d{1,4})''') {
         $Version = $Matches[1]
     } else {
         throw 'Не удалось определить $script:AppVersion в scripts\NetFix.ps1. Укажите -Version X.Y.Z'
