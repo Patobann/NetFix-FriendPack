@@ -1,0 +1,75 @@
+name: Build and Publish NetFix Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version (e.g. 2.2.0)'
+        required: true
+      notes:
+        description: 'Short release notes'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version and notes
+        id: meta
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_NOTES: ${{ inputs.notes }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if ($env:EVENT_NAME -eq 'workflow_dispatch') {
+            $ver = $env:INPUT_VERSION.Trim().TrimStart('v')
+            $tag = "v$ver"
+            $notes = $env:INPUT_NOTES
+          } else {
+            $tag = $env:REF_NAME
+            $ver = $tag.TrimStart('v')
+            $notes = (git log -1 --pretty=%s)
+          }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "notes=$notes" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Build and verify release archive
+        shell: powershell
+        env:
+          REL_VERSION: ${{ steps.meta.outputs.version }}
+          REL_REPO: ${{ github.repository }}
+          REL_NOTES: ${{ steps.meta.outputs.notes }}
+        run: |
+          & .\tools\build-release.ps1 -Version $env:REL_VERSION -Repo $env:REL_REPO -Notes $env:REL_NOTES
+
+      - name: Upload build artifact (manual run)
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: NetFix-FriendPack-${{ steps.meta.outputs.version }}
+          path: dist/*
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: NetFix FriendPack ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            dist/NetFix-FriendPack-${{ steps.meta.outputs.version }}.zip
+            dist/NetFix-FriendPack-${{ steps.meta.outputs.version }}.zip.sha256
+            dist/release.json

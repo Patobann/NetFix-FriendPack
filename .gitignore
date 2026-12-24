@@ -1,0 +1,11 @@
+# Build outputs & archives
+dist/
+*.zip
+*.sha256
+release.json
+
+# Local runtime/install artifacts
+INSTALL-PATH.txt
+*.log
+*.tmp
+*.prev

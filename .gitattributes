@@ -1,0 +1,12 @@
+# Keep exact bytes for all SHA-256 verified runtime and package files
+payload/** -text
+*.bin binary
+*.dll binary
+*.sys binary
+*.exe binary
+*.bat -text
+*.ps1 -text
+SHA256SUMS.txt -text
+README.txt -text
+LICENSE.txt -text
+UPDATE-REPO.txt -text

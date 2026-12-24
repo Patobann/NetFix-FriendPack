@@ -1,0 +1,2 @@
+# GitHub-репозиторий для обновлений NetFix FriendPack (формат owner/repo)
+Patobann/NetFix-FriendPack

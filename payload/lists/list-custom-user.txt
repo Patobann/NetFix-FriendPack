@@ -1,0 +1,27 @@
+# Custom domains for NetFix-FriendPack (Steam Workshop, Spotify, DeviantArt, Reddit, X/Twitter)
+# Used only by the custom Quic/TLS rules; original ALT11 lists remain untouched.
+steamcommunity.com
+steamusercontent.com
+open.spotify.com
+spotify.com
+api.spotify.com
+spclient.wg.spotify.com
+dealer.spotify.com
+spotifycdn.com
+scdn.co
+audio-ak-spotify-com.akamaized.net
+audio4-ak-spotify-com.akamaized.net
+heads-ak-spotify-com.akamaized.net
+deviantart.com
+www.deviantart.com
+wixmp.com
+reddit.com
+redd.it
+redditmedia.com
+redditstatic.com
+redgifs.com
+x.com
+twitter.com
+twimg.com
+t.co
+pscp.tv
