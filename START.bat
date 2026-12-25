@@ -2,7 +2,7 @@
 setlocal DisableDelayedExpansion
 chcp 65001 >nul
 set "BASE=%~dp0"
-if exist "%TEMP%" (cd /d "%TEMP%") else if exist "%SystemRoot%\Temp" (cd /d "%SystemRoot%\Temp")
+if exist "%SystemRoot%" (cd /d "%SystemRoot%")
 :menu
 cls
 echo NetFix FriendPack 2.1.3 / Zapret 2.0.0 (Windows x64)

@@ -2,7 +2,7 @@
 setlocal DisableDelayedExpansion
 title NetFix FriendPack 2.1.3 - Undo
 set "BASE=%~dp0"
-if exist "%TEMP%" (cd /d "%TEMP%") else if exist "%SystemRoot%\Temp" (cd /d "%SystemRoot%\Temp")
+if exist "%SystemRoot%" (cd /d "%SystemRoot%")
 set "ps=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
 if exist "%SystemRoot%\Sysnative\WindowsPowerShell\v1.0\powershell.exe" set "ps=%SystemRoot%\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
 if not exist "%BASE%scripts\NetFix.ps1" goto missing

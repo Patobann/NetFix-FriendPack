@@ -56,9 +56,9 @@ $script:Files=[ordered]@{
     'lists\ipset-exclude.txt' = '1d2c30e0c5f6683b050cf3ada6bac5e637a20c875081d9eff718a3c04a570a63'
     'lists\ipset-exclude-user.txt' = '19123a22bf1108815c07bda3cda8df282b30bd63e4939949928969c0fd195873'
     'lists\list-custom-user.txt' = '2658b801240c05512de542bdb7b9f14214ddfd556f8f428dcef385c09e8f3857'
-    'lists\list-exclude.txt' = '2f830d9616d9af30a46708972a17d353431276a6a59ffd95738bf891bcf755aa'
+    'lists\list-exclude.txt' = 'a270bc778ec9747ec262b059a06154b89ddf9703dd3f2c4697e593c3be758a59'
     'lists\list-exclude-user.txt' = '9d9832f02f42e60be30f94a7a1b051342db0b1b0092c656a7bc10e730d63b234'
-    'lists\list-general.txt' = '1ffe3da68a9f4269f1201112775a7334dd756eda9bfbfdda8bb24de6b4fffd4e'
+    'lists\list-general.txt' = '9f13cc5c46fead10e3be187e9157e0d6627e25699c7ef5f0cb244c932fb63183'
     'lists\list-general-user.txt' = 'c441e09399a93a87bcab5028ac2638504bda7310c7439d2e5a957672f15e454a'
     'lists\list-google.txt' = '4104b8f5119f76a3642e3176987bbcf817d98daa4899a7ecf9ee2c254958e33b'
     'lua\blobs.lua' = '7442f8f32d4d72ef6b24b754f02c9dbba2e40b0c609865350178a21ac984b18e'
@@ -363,41 +363,14 @@ function Set-OwnImage {
     if(-not $cur){throw "Собственная служба $script:Svc не найдена."}
     $target=Get-OwnImage
     if($cur.Image -ceq $target){return}
-    if(-not ('NetFix.NativeService' -as [type])){
-        Add-Type -TypeDefinition @'
-using System;
-using System.ComponentModel;
-using System.Runtime.InteropServices;
-namespace NetFix {
-    public static class NativeService {
-        private const uint SC_MANAGER_CONNECT = 0x0001;
-        private const uint SERVICE_CHANGE_CONFIG = 0x0002;
-        private const uint SERVICE_NO_CHANGE = 0xFFFFFFFF;
-        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        private static extern IntPtr OpenSCManagerW(string machine, string db, uint access);
-        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        private static extern IntPtr OpenServiceW(IntPtr scm, string name, uint access);
-        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        private static extern bool ChangeServiceConfigW(IntPtr svc, uint svcType, uint startType, uint errCtrl, string binPath, string loadOrder, IntPtr tagId, string deps, string startName, string password, string displayName);
-        [DllImport("advapi32.dll", SetLastError = true)]
-        private static extern bool CloseServiceHandle(IntPtr handle);
-        public static void SetBinaryPath(string serviceName, string binaryPath) {
-            IntPtr scm = OpenSCManagerW(null, null, SC_MANAGER_CONNECT);
-            if (scm == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error(), "OpenSCManagerW failed");
-            try {
-                IntPtr svc = OpenServiceW(scm, serviceName, SERVICE_CHANGE_CONFIG);
-                if (svc == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error(), "OpenServiceW failed");
-                try {
-                    if (!ChangeServiceConfigW(svc, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, binaryPath, null, IntPtr.Zero, null, null, null, null))
-                        throw new Win32Exception(Marshal.GetLastWin32Error(), "ChangeServiceConfigW failed");
-                } finally { CloseServiceHandle(svc); }
-            } finally { CloseServiceHandle(scm); }
-        }
+    $wmiName=$script:Svc -replace "'","''"
+    $svcObj=Get-CimInstance -ClassName Win32_Service -Filter "Name='$wmiName'" -ErrorAction Stop
+    if(-not $svcObj){throw "Собственная служба $script:Svc не найдена в WMI."}
+    $res=Invoke-CimMethod -InputObject $svcObj -MethodName Change -Arguments @{ PathName = $target } -ErrorAction Stop
+    if(-not $res -or [int]$res.ReturnValue -ne 0){
+        $rc=if($res){$res.ReturnValue}else{'null'}
+        throw "Не удалось обновить команду запуска службы $script:Svc (Win32_Service.Change код $rc)."
     }
-}
-'@ -ErrorAction Stop
-    }
-    [NetFix.NativeService]::SetBinaryPath($script:Svc,$target)
     if((Read-Svc $script:Svc).Image -cne $target){throw "Ошибка проверки команды запуска службы $script:Svc."}
 }
 function Add-Own {
