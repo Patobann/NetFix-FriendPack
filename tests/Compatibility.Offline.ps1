@@ -4,7 +4,7 @@ $src=Join-Path $root 'scripts\NetFix.Core.ps1'
 $t=$null;$e=$null
 $ast=[System.Management.Automation.Language.Parser]::ParseFile($src,[ref]$t,[ref]$e)
 if($e.Count){throw 'AST failed'}
-$names=@('Get-AvailableProfiles','Resolve-NetFixContext','Get-DefaultProfile','Get-ProfileText','Get-ProfileArgs','Test-NetFixFileHash','Get-FileSha256','Assert-PlainPath','Assert-NetFixSafeProfile','Assert-NetFixModeChange','Get-NetFixConnectionMode','Restore-NetFix','Remove-Own','Apply-NetFixUpdate','Get-StateAutoHostlist','Get-NetFixDiscordProfileHash','Test-NetFixDiscordLanAvailable','Get-NetFixLegacyDirectPair','Get-NetFixBytesHash')
+$names=@('Get-AvailableProfiles','Resolve-NetFixContext','Get-DefaultProfile','Get-ProfileText','Get-ProfileArgs','Test-NetFixFileHash','Get-FileSha256','Assert-PlainPath','Assert-NetFixSafeProfile','Assert-NetFixModeChange','Assert-NetFixRestartAllowed','Get-NetFixConnectionMode','Restore-NetFix','Remove-Own','Apply-NetFixUpdate','Get-NetFixUpdateProfile','Remove-InactiveRuns','Get-StateAutoHostlist','Get-NetFixDiscordProfileHash','Test-NetFixDiscordLanAvailable','Get-NetFixLegacyDirectPair','Get-NetFixBytesHash')
 $defs=$ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in $names},$false)
 if ($defs.Count -ne $names.Count){throw 'Missing functions'}
 foreach($fn in $defs){Set-Item -Path ("Function:\local:"+$fn.Name) -Value $fn.Body.GetScriptBlock()}
@@ -33,7 +33,7 @@ $script:NetFixDefaultFiles['lists\managed-direct.txt']='0'*64
 $blocked=$false
 try { $null=Get-ProfileArgs -Name 'VPN-Safe' -Context $ctx }catch{ $blocked=$_.Exception.Message.Contains('managed-direct.txt') }
 if(!$blocked){throw 'integrity'}
-function Get-Process { if ($script:game) {return 1} }
+function Get-Process { if ($script:game) {return [pscustomobject]@{ProcessName='PioneerGame'}} }
 function Get-NetFixConnectionMode {return $script:mode}
 function Test-NetFixDiscordLanAvailable {return $script:wired}
 $ctx.IsSandbox=$false
@@ -96,7 +96,7 @@ function Use-Run {param($Id,$Context) $Context.RunDir=Join-Path $Context.EngineR
 function Get-AvailableProfiles {return @('VPN-Safe','Discord-LAN','ALT2')}
 function Copy-Engine {}
 function Copy-UserCustomizations {}
-function Test-Profile {param($Name,$AutoHostlist,$Context) if ($AutoHostlist -or $Name -ne $script:expectedProfile){throw 'wrong profile'}}
+function Test-Profile {param($Name,$AutoHostlist,$Context) if ($AutoHostlist -ne $script:expectedLearning -or $Name -ne $script:expectedProfile){throw 'wrong profile'}}
 function Set-ActiveProfile {}
 function Set-OwnImage {}
 function Start-OwnSafely {param($FinalMode) $script:actions+=$FinalMode }
@@ -105,6 +105,7 @@ function Sync-RescueFiles {}
 function Remove-Item { throw 'No filesystem removal expected' }
 function Ask {param($text,$ctx) $script:prompts++;return ($script:decision -gt $script:prompts)}
 $script:game=$false
+$script:expectedLearning=$false
 $script:mode='PROXY'
 $script:fault='ok'
 $script:gone=$false
@@ -112,7 +113,7 @@ foreach($script:wired in @($true,$false)) {
  $script:expectedProfile=if($wired){'Discord-LAN'}else{'VPN-Safe'}
  foreach($script:decision in 1,2,3) {
  $script:prompts=0;$script:actions=@();$script:listsChecked=$false
- $ctx=[pscustomobject]@{IsSandbox=$false;State=[pscustomobject]@{Phase='Active';Id='old';AutoHostlist=$true;Profile='ALT2';Pending=''};AppVersion='2.1.6';EngineRoot=(Join-Path $root 'nonexistent-test-only');RunDir=$root;Profiles=@();LogFile='';SyncBase=''}
+ $ctx=[pscustomobject]@{IsSandbox=$false;BaseDir=$root;State=[pscustomobject]@{Phase='Active';Id='old';AutoHostlist=$true;Profile='ALT2';Pending=''};AppVersion='2.1.6';EngineRoot=(Join-Path $root 'nonexistent-test-only');RunDir=$root;Profiles=@();LogFile='';SyncBase=''}
  $failed=$false
  try{Apply-NetFixUpdate -Context $ctx}catch{$failed=$true; $msg=$_.Exception.Message}
  if($failed -ne ($decision -eq 2)){throw "outcome $decision $msg"}
@@ -124,3 +125,25 @@ foreach($script:wired in @($true,$false)) {
 }
 }
 Write-Output 'OK 6 migrations: cancellation, rollback, confirmation with and without LAN'
+
+# Используем ту же ветку выбора, что и при реальном обновлении, с имитацией сети и службы.
+function Get-NetFixInactiveRun { return @() }
+$kept=0
+foreach ($script:wired in @($true,$false)) {
+ foreach ($script:mode in @('PROXY','NO_KNOWN_TUN')) {
+  foreach ($old in @('VPN-Safe','Discord-LAN','ALT2','RemovedProfile')) {
+   $script:expectedProfile=if ($old -eq 'VPN-Safe' -or ($old -eq 'ALT2' -and $mode -eq 'NO_KNOWN_TUN')) { $old }
+                           elseif ($wired) { 'Discord-LAN' } else { 'VPN-Safe' }
+   $script:expectedLearning=$expectedProfile -eq 'ALT2'
+   $script:decision=3; $script:prompts=0; $script:actions=@(); $script:listsChecked=$false
+   $ctx=[pscustomobject]@{IsSandbox=$false;BaseDir=$root;State=[pscustomobject]@{Phase='Active';Id='old';AutoHostlist=($old -eq 'ALT2');Profile=$old;Pending=''};AppVersion='2.2.2';EngineRoot=(Join-Path $root 'nonexistent-test-only');RunDir=$root;Profiles=@();LogFile='';SyncBase=''}
+   Apply-NetFixUpdate -Context $ctx
+   if($ctx.State.Profile -ne $expectedProfile -or $ctx.State.AutoHostlist -ne $expectedLearning -or
+      $ctx.State.PreviousProfile -ne $old -or $ctx.State.Phase -ne 'Active' -or !$listsChecked -or $prompts -ne 2){
+       throw "profile $old, mode $mode, Ethernet $wired"
+   }
+   $kept++
+  }
+ }
+}
+Write-Output "OK $kept update profile choices with working, incompatible and missing profiles"

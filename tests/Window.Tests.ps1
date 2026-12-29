@@ -241,3 +241,51 @@ Describe 'Вид окна, статус службы и локальная ис�
         $result.Safe | Should Be $true
     }
 }
+
+Describe 'Обзор на экранах с масштабированием' {
+    It 'оставляет установку в видимой области и сохраняет доступ к содержимому на маленьком экране' {
+        $checks = Invoke-InStaThread -TimeoutMs 60000 -Parameters @{ Root=$repoRoot } -ScriptBlock {
+            param($Root)
+            $ErrorActionPreference = 'Stop'
+            . (Join-Path $Root 'tests\TestHelpers.ps1')
+            foreach ($m in 'Core','Diagnostics','Updater','Gui') { . (Join-Path $Root "scripts\NetFix.$m.ps1") }
+            $sb = New-NetFixTestSandbox -RepoRoot $Root -CopyPayload -CopyScripts
+            $win = $null
+            try {
+                $win = New-NetFixGuiWindow -Context (New-TestNetFixContext -Sandbox $sb)
+                $c = $win.Tag
+                $c.Controls.ElevateButton.Visibility = 'Visible'
+                $c.Controls.PrivilegeBadgeText.Text = 'Пользователь'
+                $panel = $win.Content
+                $view = $c.Controls.MainTabs.Items[0].Content
+                $button = $c.Controls.InstallButton
+                $count = 0
+                foreach ($simple in @($true,$false)) {
+                    Show-GuiLayout $c $simple
+                    # Клиентская область в единицах WPF с учётом рамки и панели задач при 100, 150 и 200%.
+                    foreach ($size in @(@(1164,740),@(1264,640),@(944,460),@(894,432),@(752,352),@(667,303))) {
+                        $width,$height = $size
+                        $panel.Measure([Windows.Size]::new($width,$height))
+                        $panel.Arrange([Windows.Rect]::new(0,0,$width,$height))
+                        $panel.UpdateLayout()
+                        $point = [Windows.Point]::new($button.ActualWidth,$button.ActualHeight)
+                        $tabEdge = $button.TranslatePoint($point, $view)
+                        $edge = $button.TranslatePoint($point, $panel)
+                        if ($button.ActualWidth -lt 100 -or $button.ActualHeight -lt 20 -or
+                            $tabEdge.Y -gt $view.ActualHeight -or $tabEdge.X -gt $view.ActualWidth -or
+                            $edge.X -gt $panel.ViewportWidth -or $edge.Y -gt $panel.ExtentHeight -or
+                            ($height -ge 352 -and $edge.Y -gt $panel.ViewportHeight)) {
+                            throw "Кнопка установки обрезана при $width × $height. Простой режим $simple."
+                        }
+                        $count++
+                    }
+                }
+                return $count
+            } finally {
+                if ($win) { $win.Tag.Cleanup(); $win.Close() }
+                $sb.Dispose()
+            }
+        }
+        $checks | Should Be 12
+    }
+}

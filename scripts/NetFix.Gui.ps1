@@ -264,7 +264,9 @@ function Start-GuiBackgroundTask {
                 }.GetNewClosure()
 
                 $token.ThrowIfCancellationRequested()
-                if ($taskName -notin @('BatchDiag','QuickCheck','CheckDoh','CheckUpdate','FlowsealDl')) {
+                # При запросе UAC блокировку берёт сам установщик после подтверждения Windows.
+                $elevateInstall = $taskName -eq 'Install' -and -not $ctx.IsSandbox -and -not (Test-NetFixIsElevated)
+                if (-not $elevateInstall -and $taskName -notin @('BatchDiag','QuickCheck','CheckDoh','CheckUpdate','FlowsealDl')) {
                     if (-not $ctx.IsSandbox) {
                         Test-System
                         if ($taskName -eq 'Install') { Test-Extracted -Context $ctx; Assert-PlainPath $ctx.BaseDir }
@@ -288,8 +290,12 @@ function Start-GuiBackgroundTask {
                         $gate = $null
                     }
                 }
-                $workSb = [scriptblock]::Create($workCode)
-                $res = & $workSb $ctx $argMap $token $onProgress
+                if ($elevateInstall) {
+                    $res = Invoke-NetFixElevatedInstall -Context $ctx -TargetProfile $argMap.TargetProfile
+                } else {
+                    $workSb = [scriptblock]::Create($workCode)
+                    $res = & $workSb $ctx $argMap $token $onProgress
+                }
                 $eventQueue.Enqueue([pscustomobject]@{
                     Type   = 'Completed'
                     Task   = $taskName
@@ -329,9 +335,7 @@ function Start-GuiBackgroundTask {
 
         $ar = $ps.BeginInvoke()
     } catch {
-        if ($ps) { $ps.Dispose() }
-        if ($rs) { $rs.Dispose() }
-        $cts.Dispose()
+        Close-GuiWorker -Worker ([pscustomobject]@{ Ps=$ps; Rs=$rs; Cts=$cts })
         Append-GuiLogLine $Ctrl "[FAIL] Ошибка запуска: $($_.Exception.Message)"
         Set-GuiBusyState $Ctrl $false 'Ошибка запуска. Подробности в журнале.'
         return
@@ -349,6 +353,19 @@ function Start-GuiBackgroundTask {
     Set-GuiBusyState -Ctrl $Ctrl -Busy $true -StatusText $BusyMessage -AllowCancel $AllowCancel
 }
 
+function Close-GuiWorker {
+    param([Parameter(Mandatory = $true)]$Worker)
+    # Отказ одного объекта не должен мешать освобождению остальных.
+    if ($Worker.Rs) {
+        try { $Worker.Rs.Close() } catch { Write-Verbose 'Не удалось закрыть фоновый сеанс NetFix.' }
+    }
+    foreach ($name in @('Ps','Rs','Cts')) {
+        if ($Worker.$name) {
+            try { $Worker.$name.Dispose() } catch { Write-Verbose "Не удалось освободить ресурс фоновой задачи ($name)." }
+        }
+    }
+}
+
 function Stop-GuiActiveWorker {
     param(
         [Parameter(Mandatory = $true)]$Ctrl,
@@ -356,14 +373,12 @@ function Stop-GuiActiveWorker {
     )
     $w = $Ctrl.ActiveWorker
     if ($null -eq $w) { return }
-    try { if ($w.Cts) { $w.Cts.Cancel() } } catch {}
+    try { if ($w.Cts) { $w.Cts.Cancel() } } catch { Write-Verbose 'Запрос отмены фоновой задачи не принят.' }
     if ($Wait -and $w.Ar) {
-        try { $null = $w.Ar.AsyncWaitHandle.WaitOne(1500) } catch {}
+        try { $null = $w.Ar.AsyncWaitHandle.WaitOne(1500) } catch { Write-Verbose 'Не удалось дождаться завершения фоновой задачи.' }
     }
-    try { if ($w.Ps) { $w.Ps.Stop() } } catch {}
-    try { if ($w.Ps) { $w.Ps.Dispose() } } catch {}
-    try { if ($w.Rs) { $w.Rs.Close(); $w.Rs.Dispose() } } catch {}
-    try { if ($w.Cts) { $w.Cts.Dispose() } } catch {}
+    try { if ($w.Ps) { $w.Ps.Stop() } } catch { Write-Verbose 'Не удалось остановить фоновую команду.' }
+    Close-GuiWorker -Worker $w
     $Ctrl.ActiveWorker = $null
 }
 
@@ -670,7 +685,8 @@ function Refresh-GuiUserListEditor {
 function Refresh-GuiStatus {
     param([Parameter(Mandatory = $true)]$Ctrl)
     $ctx = $Ctrl.Context
-    $st = Get-NetFixStatus -Context $ctx
+    $ahlDomains = @()
+    $st = Get-NetFixStatus -Context $ctx -AutoHostlistDomains ([ref]$ahlDomains)
     $Ctrl.LastStatus = $st
     $plan = if ($st.InstallStatus -eq 'PendingOperation') { Get-NetFixRecoveryPlan $ctx.State }
     $Ctrl.RecoveryToken = if ($plan) { $plan.Token } else { '' }
@@ -710,7 +726,7 @@ function Refresh-GuiStatus {
     }
 
     $proxyBanner = if (Get-Command Get-NetFixProxyBanner -ErrorAction SilentlyContinue) {
-        Get-NetFixProxyBanner -Context $ctx
+        Get-NetFixProxyBanner -Context $ctx -ProxyInfo $st.ProxyStatus
     } elseif ($st.ProxyStatus -and $st.ProxyStatus.DisplayText) {
         [string]$st.ProxyStatus.DisplayText
     } else {
@@ -744,11 +760,16 @@ function Refresh-GuiStatus {
     }
     $Ctrl.Controls['SimpleTitle'].Text = $statusTextRu
     $Ctrl.Controls['SimpleAdvice'].Text = switch ($st.InstallStatus) {
-        'Running'      { "Активный профиль — $($st.Profile). Откройте нужный сайт или приложение. Если связи нет, запустите быструю проверку и сравните результаты на вкладке диагностики." }
+        'Running'      {
+            if ($st.InstalledVersion -and [version]$st.InstalledVersion -lt [version]$st.AppVersion -and
+                [IO.Directory]::Exists((Join-Path $ctx.BaseDir 'payload'))) {
+                "Сейчас работает версия $($st.InstalledVersion). Чтобы установить $($st.AppVersion) из этой папки, нажмите «Установить / Обновить службу»."
+            } else { "Активный профиль — $($st.Profile). Откройте нужный сайт или приложение. Если связи нет, запустите быструю проверку и сравните результаты на вкладке диагностики." }
+        }
         'Changing'     { 'Дождитесь окончания операции. Статус обновится автоматически.' }
         'Paused'       { 'Служба приостановлена. Проверьте её состояние в оснастке служб Windows.' }
         'Stopped'      { 'Нажмите «Запустить службу», затем проверьте связь в приложении. Если служба снова остановится, откройте журнал.' }
-        'NotInstalled' { 'Нажмите «Установить / Обновить службу». Если Windows запросит права администратора, подтвердите запрос и нажмите кнопку ещё раз в новом окне.' }
+        'NotInstalled' { 'Нажмите «Установить / Обновить службу». Подтвердите запрос Windows и дождитесь вопроса «Всё работает?».' }
         default        { 'Обновите статус и проверьте журнал. Откройте «Все функции», чтобы увидеть подробности и варианты восстановления.' }
     }
     $statusBadge = $Ctrl.Controls['StatusBadgeText']
@@ -777,9 +798,10 @@ function Refresh-GuiStatus {
         $ovProf.Text = if ($st.Profile) { "$($st.Profile)$prevTxt" } elseif ($st.Error) { 'Не определён' } else { 'Не выбран (нет установки)' }
         if ($Ctrl.PendingTrialProfile -or $Ctrl.PendingZapretTrial) { $ovProf.Text = "Проба $($ctx.State.Pending), сохранён $($st.Profile)" }
     }
+    $domainCount = if ($null -eq $st.AutoHostlistCount) { 'нет данных' } else { [string]$st.AutoHostlistCount }
     $ovAhl = $Ctrl.Controls['OverviewAutoHostlistText']
     if ($null -ne $ovAhl) {
-        $ovAhl.Text = if ($st.AutoHostlist) { "ВКЛ (доменов: $($st.AutoHostlistCount))" } else { "ВЫКЛ (доменов: $($st.AutoHostlistCount))" }
+        $ovAhl.Text = if ($st.AutoHostlist) { "ВКЛ (доменов: $domainCount)" } else { "ВЫКЛ (доменов: $domainCount)" }
     }
     $templateInUse = $null
     if ($st.Phase -eq 'Active' -and -not $st.Error) {
@@ -801,7 +823,9 @@ function Refresh-GuiStatus {
 
     $ovWd = $Ctrl.Controls['OverviewWinDivertText']
     if ($null -ne $ovWd) {
-        if ($st.WinDivert) {
+        if ($st.WinDivertUnavailable) {
+            $ovWd.Text = 'Не удалось проверить состояние драйвера'
+        } elseif ($st.WinDivert) {
             $ovWd.Text = "$($st.WinDivert.Status) ($($st.WinDivert.FilePath))"
         } else {
             $ovWd.Text = 'Не загружен'
@@ -813,7 +837,7 @@ function Refresh-GuiStatus {
     }
 
     $tcpTsOn = $false
-    try { $tcpTsOn = Test-TcpTimestampsEnabled } catch {}
+    try { $tcpTsOn = Test-TcpTimestampsEnabled } catch { Write-Verbose 'Состояние TCP Timestamps недоступно.' }
     $tcpWarn = $Ctrl.Controls['TcpTimestampsWarningText']
     if ($null -ne $tcpWarn) {
         if ($tcpTsOn) {
@@ -836,7 +860,7 @@ function Refresh-GuiStatus {
             try {
                 $pTxt = Get-ProfileText -Name $pName -Context $ctx
                 if ($pTxt -match 'tcp_ts=') { $usesTs = $true }
-            } catch {}
+            } catch { Write-Verbose "Не удалось проверить параметры профиля $pName." }
             $isAct = ($st.Phase -eq 'Active' -and $st.Profile -and $pName -eq $st.Profile)
             $tags = [Collections.Generic.List[string]]::new()
             if ($isAct) { $tags.Add('активен') }
@@ -871,7 +895,7 @@ function Refresh-GuiStatus {
     $ahlSt = $Ctrl.Controls['AutoHostlistStatusText']
     $ahlBtn = $Ctrl.Controls['AutoHostlistToggleButton']
     if ($null -ne $ahlSt) {
-        $ahlSt.Text = if ($st.AutoHostlist) { "Автопоиск ТСПУ: ВКЛ (доменов: $($st.AutoHostlistCount))" } else { "Автопоиск ТСПУ: ВЫКЛ (доменов: $($st.AutoHostlistCount))" }
+        $ahlSt.Text = if ($st.AutoHostlist) { "Автопоиск ТСПУ: ВКЛ (доменов: $domainCount)" } else { "Автопоиск ТСПУ: ВЫКЛ (доменов: $domainCount)" }
         if ($st.Profile -in @('VPN-Safe','Discord-LAN')) { $ahlSt.Text = "$($st.Profile) • автообучение выключено" }
     }
     if ($null -ne $ahlBtn) {
@@ -879,10 +903,6 @@ function Refresh-GuiStatus {
     }
     $ahlLb = $Ctrl.Controls['AutoHostlistListBox']
     if ($null -ne $ahlLb) {
-        $ahlDomains = @()
-        if ($ctx.RunDir) {
-            try { $ahlDomains = @(Get-AutoHostlistDomains -Context $ctx) } catch {}
-        }
         $ahlLb.ItemsSource = $ahlDomains
     }
 
@@ -935,7 +955,7 @@ function Invoke-GuiActionRepair {
         if ([Windows.MessageBox]::Show($Ctrl.Window, $message, 'Восстановление NetFix', 'YesNo', 'Warning', 'No') -ne 'Yes') { return }
     }
     Start-GuiBackgroundTask -Ctrl $Ctrl -TaskName 'Repair' -BusyMessage 'Проверка состояния NetFix...' -AllowCancel:$false -Arguments @{ Token=$expected } -WorkScript {
-        param($ctx, $argMap, $token, $onProgress)
+        param($ctx, $argMap)
         if ($argMap.Token) {
             Invoke-NetFixRecovery -Context $ctx -ExpectedToken $argMap.Token
             return 'Восстановление завершено. Проверьте состояние на вкладке обзора.'
@@ -1250,7 +1270,7 @@ function New-NetFixGuiWindow {
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="TabItem">
-                        <Border x:Name="Tab" CornerRadius="5" Margin="2,2,2,6" Padding="12,8" Background="{TemplateBinding Background}">
+                        <Border x:Name="Tab" CornerRadius="5" Margin="2,2,2,5" Padding="12,6" Background="{TemplateBinding Background}">
                             <TextBlock x:Name="Caption" Text="{TemplateBinding Header}" Foreground="{DynamicResource QuietBrush}" HorizontalAlignment="Center"/>
                         </Border>
                         <ControlTemplate.Triggers>
@@ -1342,7 +1362,11 @@ function New-NetFixGuiWindow {
         </Style>
     </Window.Resources>
 
-    <Grid Margin="14">
+    <!-- При крупном масштабе шапка и вкладки могут занять всю высоту окна. -->
+    <ScrollViewer Margin="10,6" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto">
+    <Grid MinWidth="600" MinHeight="400"
+          Width="{Binding ViewportWidth, RelativeSource={RelativeSource AncestorType=ScrollViewer}}"
+          Height="{Binding ViewportHeight, RelativeSource={RelativeSource AncestorType=ScrollViewer}}">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
@@ -1351,18 +1375,29 @@ function New-NetFixGuiWindow {
         </Grid.RowDefinitions>
 
         <!-- Header -->
-        <Border Grid.Row="0" Background="{DynamicResource CardBrush}" BorderBrush="{DynamicResource RuleBrush}" BorderThickness="1" CornerRadius="8" Padding="14,10" Margin="0,0,0,8">
+        <Border Grid.Row="0" Background="{DynamicResource CardBrush}" BorderBrush="{DynamicResource RuleBrush}" BorderThickness="1" CornerRadius="8" Padding="14,6" Margin="0,0,0,8">
             <Grid>
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="1.1*" MaxWidth="488"/>
                 </Grid.ColumnDefinitions>
                 <StackPanel Grid.Column="0" Orientation="Vertical">
                     <WrapPanel VerticalAlignment="Center">
-                        <Border Background="#2158CB" CornerRadius="7" Width="30" Height="30" Margin="0,0,9,0">
-                            <Path Data="M 0,13 L 0,2 14,14 14,3 M 0,13 L 3,13 M 11,3 L 14,3" HorizontalAlignment="Center" VerticalAlignment="Center" Stroke="White" StrokeThickness="2.6" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
-                        </Border>
-                        <TextBlock VerticalAlignment="Center" Text="NetFix FriendPack" FontSize="20" FontWeight="Bold" Foreground="{DynamicResource InkBrush}"/>
+                        <StackPanel Orientation="Horizontal">
+                            <StackPanel.Style>
+                                <Style TargetType="StackPanel">
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding ComputedVerticalScrollBarVisibility, RelativeSource={RelativeSource AncestorType=ScrollViewer}}" Value="Visible">
+                                            <Setter Property="Visibility" Value="Collapsed"/>
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </StackPanel.Style>
+                            <Border Background="#2158CB" CornerRadius="7" Width="30" Height="30" Margin="0,0,9,0">
+                                <Path Data="M 0,13 L 0,2 14,14 14,3 M 0,13 L 3,13 M 11,3 L 14,3" HorizontalAlignment="Center" VerticalAlignment="Center" Stroke="White" StrokeThickness="2.6" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+                            </Border>
+                            <TextBlock VerticalAlignment="Center" Text="NetFix FriendPack" FontSize="20" FontWeight="Bold" Foreground="{DynamicResource InkBrush}"/>
+                        </StackPanel>
                         <Border Background="{DynamicResource TintBrush}" BorderBrush="{DynamicResource TintBorderBrush}" BorderThickness="1" CornerRadius="5" Padding="7,2" Margin="10,0,0,0" VerticalAlignment="Center">
                             <TextBlock x:Name="AppVersionText" Text="NetFix FriendPack" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource LinkBrush}"/>
                         </Border>
@@ -1370,9 +1405,9 @@ function New-NetFixGuiWindow {
                             <TextBlock x:Name="StatusBadgeText" Text="Загрузка..." FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource QuietBrush}"/>
                         </Border>
                     </WrapPanel>
-                    <TextBlock x:Name="LiveText" Text="Контроль состояния службы" Foreground="{DynamicResource SoftBrush}" FontSize="12" Margin="40,2,0,0"/>
+                    <TextBlock x:Name="LiveText" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" Text="Контроль состояния службы" Foreground="{DynamicResource SoftBrush}" FontSize="12" Margin="40,2,0,0"/>
                 </StackPanel>
-                <WrapPanel Grid.Column="1" MaxWidth="488" HorizontalAlignment="Right" VerticalAlignment="Center">
+                <WrapPanel Grid.Column="1" HorizontalAlignment="Right" VerticalAlignment="Center">
                     <Button x:Name="ModeButton" Style="{StaticResource ModernButton}" Padding="9,5" Margin="0,2,6,2"/>
                     <Button x:Name="ThemeButton" Style="{StaticResource ModernButton}" Padding="9,5" Margin="0,2,6,2"/>
                     <Button x:Name="TrayButton" Content="В трей" ToolTip="Нажмите на значок NetFix в области уведомлений, чтобы вернуть окно" Style="{StaticResource ModernButton}" Padding="9,5" Margin="0,2,6,2"/>
@@ -1405,17 +1440,31 @@ function New-NetFixGuiWindow {
                             </DockPanel>
                         </Border>
                         <Border Style="{StaticResource CardStyle}">
-                            <DockPanel>
-                                <Button x:Name="QuickCheckButton" DockPanel.Dock="Left" Content="Быстрая проверка" Style="{StaticResource PrimaryButton}" Margin="0,0,14,0" VerticalAlignment="Center"/>
-                                <TextBlock x:Name="QuickCheckText" Text="Покажет состояние NetFix и проверит доступ к example.com, Discord, YouTube и Steam." TextWrapping="Wrap" VerticalAlignment="Center"/>
-                            </DockPanel>
+                            <StackPanel>
+                                <WrapPanel>
+                                    <Button x:Name="InstallButton" Content="Установить / Обновить службу" Style="{StaticResource PrimaryButton}" Margin="0,0,8,8"/>
+                                    <Button x:Name="RefreshStatusButton" Content="Обновить статус" Style="{StaticResource ModernButton}" Margin="0,0,8,8"/>
+                                    <Button x:Name="StartServiceButton" Content="Запустить службу" Style="{StaticResource SuccessButton}" Margin="0,0,8,8"/>
+                                    <Button x:Name="StopServiceButton" Content="Остановить службу" Style="{StaticResource ModernButton}" Margin="0,0,8,8"/>
+                                    <Button x:Name="RepairButton" Content="Проверить целостность" Style="{StaticResource ModernButton}" Margin="0,0,8,8"/>
+                                    <Button x:Name="UndoButton" Content="Удалить и откатить (UNDO)" Style="{StaticResource DangerButton}" Margin="0,0,8,8"/>
+                                </WrapPanel>
+                                <TextBlock Text="Проверить подключение и посмотреть профили можно без прав администратора. NetFix не меняет внешний IP-адрес."
+                                           Foreground="{DynamicResource SoftBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                            </StackPanel>
                         </Border>
                         <Border x:Name="SimpleHint" Style="{StaticResource CardStyle}" Background="{DynamicResource TintBrush}" BorderBrush="{DynamicResource TintBorderBrush}" Padding="18,16">
                             <StackPanel>
                                 <TextBlock x:Name="SimpleTitle" FontSize="18" FontWeight="SemiBold" Foreground="{DynamicResource DeepInfoBrush}"/>
                                 <TextBlock x:Name="SimpleAdvice" Margin="0,5,0,8" TextWrapping="Wrap" FontSize="14"/>
-                                <TextBlock Text="Чтобы сменить профиль, обновить или удалить NetFix, нажмите «Все функции»." Foreground="{DynamicResource MutedBrush}" TextWrapping="Wrap"/>
+                                <TextBlock Text="Чтобы сменить профиль, найти обновления или удалить NetFix, нажмите «Все функции»." Foreground="{DynamicResource MutedBrush}" TextWrapping="Wrap"/>
                             </StackPanel>
+                        </Border>
+                        <Border Style="{StaticResource CardStyle}">
+                            <DockPanel>
+                                <Button x:Name="QuickCheckButton" DockPanel.Dock="Left" Content="Быстрая проверка" Style="{StaticResource PrimaryButton}" Margin="0,0,14,0" VerticalAlignment="Center"/>
+                                <TextBlock x:Name="QuickCheckText" Text="Покажет состояние NetFix и проверит доступ к example.com, Discord, YouTube и Steam." TextWrapping="Wrap" VerticalAlignment="Center"/>
+                            </DockPanel>
                         </Border>
                         <Border x:Name="TechnicalPanel" Style="{StaticResource CardStyle}">
                             <Grid>
@@ -1459,21 +1508,6 @@ function New-NetFixGuiWindow {
                             </Grid>
                         </Border>
 
-                        <Border Style="{StaticResource CardStyle}">
-                            <StackPanel>
-                                <TextBlock Text="Управление NetFix" FontSize="15" FontWeight="SemiBold" Margin="0,0,0,10"/>
-                                <WrapPanel>
-                                    <Button x:Name="RefreshStatusButton" Content="Обновить статус" Style="{StaticResource ModernButton}" Margin="0,0,8,8"/>
-                                    <Button x:Name="InstallButton" Content="Установить / Обновить службу" Style="{StaticResource PrimaryButton}" Margin="0,0,8,8"/>
-                                    <Button x:Name="StartServiceButton" Content="Запустить службу" Style="{StaticResource SuccessButton}" Margin="0,0,8,8"/>
-                                    <Button x:Name="StopServiceButton" Content="Остановить службу" Style="{StaticResource ModernButton}" Margin="0,0,8,8"/>
-                                    <Button x:Name="RepairButton" Content="Проверить целостность" Style="{StaticResource ModernButton}" Margin="0,0,8,8"/>
-                                    <Button x:Name="UndoButton" Content="Удалить и откатить (UNDO)" Style="{StaticResource DangerButton}" Margin="0,0,8,8"/>
-                                </WrapPanel>
-                                <TextBlock Text="Проверить подключение и посмотреть профили можно без прав администратора. NetFix не меняет внешний IP-адрес."
-                                           Foreground="{DynamicResource SoftBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,4,0,0"/>
-                            </StackPanel>
-                        </Border>
                         <Border x:Name="BackupPanel" Style="{StaticResource CardStyle}">
                             <StackPanel>
                                 <TextBlock Text="Резервная копия настроек" FontSize="15" FontWeight="SemiBold" Margin="0,0,0,8"/>
@@ -1792,7 +1826,7 @@ function New-NetFixGuiWindow {
                                     <Button x:Name="CheckNetFixUpdateButton" Content="Проверить обновление" Style="{StaticResource ModernButton}" Margin="0,0,8,4"/>
                                     <Button x:Name="UpdateNetFixButton" Content="Обновить NetFix…" Style="{StaticResource PrimaryButton}" Margin="0,0,8,4"/>
                                 </WrapPanel>
-                                <TextBlock x:Name="NetFixUpdateStatusText" Text="Проверяет SHA256SUMS.txt и подпись WinDivert64.sys, не обращается к release-assets.githubusercontent.com." Foreground="{DynamicResource MutedBrush}" TextWrapping="Wrap"/>
+                                <TextBlock x:Name="NetFixUpdateStatusText" Text="Перед установкой NetFix проверит подлинность обновления. Если проверка не пройдёт, служба продолжит работать." Foreground="{DynamicResource MutedBrush}" TextWrapping="Wrap"/>
                             </StackPanel>
                         </Border>
 
@@ -1894,6 +1928,7 @@ function New-NetFixGuiWindow {
             </Grid>
         </Border>
     </Grid>
+    </ScrollViewer>
 </Window>
 '@
 
@@ -1991,7 +2026,7 @@ function New-NetFixGuiWindow {
             } finally { $this.Tray.Dispose(); $this.Tray = $null }
         }
         if ($this.Timer) {
-            try { $this.Timer.Stop() } catch {}
+            try { $this.Timer.Stop() } catch { Write-Verbose 'Не удалось остановить таймер окна.' }
         }
         Stop-GuiActiveWorker -Ctrl $this -Wait:$true
         if ($this.Context) {
@@ -2092,9 +2127,7 @@ function New-NetFixGuiWindow {
                     $evType = 'Error'
                     $ev = [pscustomobject]@{ Message = $_.Exception.Message }
                 }
-                try { if ($worker.Ps) { $worker.Ps.Dispose() } } catch {}
-                try { if ($worker.Rs) { $worker.Rs.Close(); $worker.Rs.Dispose() } } catch {}
-                try { if ($worker.Cts) { $worker.Cts.Dispose() } } catch {}
+                Close-GuiWorker -Worker $worker
                 $c.ActiveWorker = $null
             }
 
@@ -2116,7 +2149,9 @@ function New-NetFixGuiWindow {
                 Set-GuiBusyState -Ctrl $c -Busy $false -StatusText ("Ошибка: " + $errMsg)
                 Append-GuiLogLine -Ctrl $c -Line "[FAIL] $errMsg"
                 if ($worker -and $worker.OnError) {
-                    try { & $worker.OnError $c $errMsg } catch {}
+                    try { & $worker.OnError $c $errMsg } catch {
+                        Append-GuiLogLine $c '[WARN] Не удалось показать подробности ошибки. Проверьте журнал.'
+                    }
                 } else {
                     if (-not $c.Context.IsSandbox) {
                         [Windows.MessageBox]::Show($c.Window, $errMsg, 'Ошибка операции', [Windows.MessageBoxButton]::OK, [Windows.MessageBoxImage]::Error) | Out-Null
@@ -2181,7 +2216,10 @@ function New-NetFixGuiWindow {
     $cancelHandler = {
         $c = ([Windows.Window]::GetWindow($this)).Tag
         if ($c.ActiveWorker -and $c.ActiveWorker.Cts) {
-            try { $c.ActiveWorker.Cts.Cancel() } catch {}
+            try { $c.ActiveWorker.Cts.Cancel() } catch {
+                Append-GuiLogLine $c '[WARN] Не удалось передать запрос на отмену. Дождитесь окончания операции.'
+                return
+            }
             $stTb = $c.Controls['OperationStatusText']
             if ($null -ne $stTb) { $stTb.Text = 'Отмена операции...' }
         }
@@ -2214,11 +2252,10 @@ function New-NetFixGuiWindow {
 
     $controls['InstallButton'].Add_Click({
         $c = ([Windows.Window]::GetWindow($this)).Tag
-        if (-not (Test-GuiElevationOrPrompt -Ctrl $c)) { return }
         $selItem = $c.Controls['ProfilesListBox'].SelectedItem
         $chosenProf = if ($c.Simple) { '' } elseif ($selItem) { [string]$selItem.Name } else { '' }
         Start-GuiBackgroundTask -Ctrl $c -TaskName 'Install' -BusyMessage 'Установка / обновление службы NetFix...' -AllowCancel:$false -Arguments @{ TargetProfile = $chosenProf } -WorkScript {
-            param($ctx, $argMap, $token, $onProgress)
+            param($ctx, $argMap)
             $tp = [string]$argMap['TargetProfile']
             Install-NetFix -Context $ctx -TargetProfile $tp
             if (-not $ctx.State -or $ctx.State.Phase -ne 'Active') { return 'Установка отменена или восстановлена исходная конфигурация.' }
@@ -2233,7 +2270,7 @@ function New-NetFixGuiWindow {
         $c = ([Windows.Window]::GetWindow($this)).Tag
         if (-not (Test-GuiElevationOrPrompt -Ctrl $c)) { return }
         Start-GuiBackgroundTask -Ctrl $c -TaskName 'StartSvc' -BusyMessage 'Запуск службы NetFix...' -AllowCancel:$false -WorkScript {
-            param($ctx, $argMap, $token, $onProgress)
+            param($ctx)
             Start-NetFixService -Context $ctx
             return 'Служба NetFix запущена.'
         }
@@ -2243,7 +2280,7 @@ function New-NetFixGuiWindow {
         $c = ([Windows.Window]::GetWindow($this)).Tag
         if (-not (Test-GuiElevationOrPrompt -Ctrl $c)) { return }
         Start-GuiBackgroundTask -Ctrl $c -TaskName 'StopSvc' -BusyMessage 'Остановка службы NetFix...' -AllowCancel:$false -WorkScript {
-            param($ctx, $argMap, $token, $onProgress)
+            param($ctx)
             Stop-NetFixService -Context $ctx
             return 'Служба NetFix остановлена.'
         }
@@ -2354,7 +2391,7 @@ function New-NetFixGuiWindow {
         $ans = [Windows.MessageBox]::Show($c.Window, 'Удалить службу NetFixFriendPack2 и вернуть исходное состояние служб и политик DNS?', 'Подтверждение UNDO', [Windows.MessageBoxButton]::YesNo, [Windows.MessageBoxImage]::Warning)
         if ($ans -ne [Windows.MessageBoxResult]::Yes) { return }
         Start-GuiBackgroundTask -Ctrl $c -TaskName 'Undo' -BusyMessage 'Выполнение отката (UNDO)...' -AllowCancel:$false -WorkScript {
-            param($ctx, $argMap, $token, $onProgress)
+            param($ctx)
             Restore-NetFix -Context $ctx
             return 'Откат UNDO завершён.'
         }
@@ -2511,7 +2548,7 @@ function New-NetFixGuiWindow {
         Start-GuiBackgroundTask -Ctrl $c -TaskName 'QuickSwitch' -BusyMessage "Переключение профиля на $($sel.Name)..." -AllowCancel:$false -Arguments @{
             TargetProfile = [string]$sel.Name
         } -WorkScript {
-            param($ctx, $argMap, $token, $onProgress)
+            param($ctx, $argMap)
             Switch-Profile -Name $argMap['TargetProfile'] -SkipTrial -ConfirmDecision $true -Context $ctx
             return "Профиль $($argMap['TargetProfile']) применён."
         } -OnComplete {
@@ -2524,7 +2561,7 @@ function New-NetFixGuiWindow {
         $c = ([Windows.Window]::GetWindow($this)).Tag
         if (-not (Test-GuiElevationOrPrompt -Ctrl $c)) { return }
         Start-GuiBackgroundTask -Ctrl $c -TaskName 'ConfirmProfile' -BusyMessage 'Сохранение пробного профиля...' -AllowCancel:$false -WorkScript {
-            param($ctx, $argMap, $token, $onProgress)
+            param($ctx, $argMap)
             return (Confirm-TrialProfileSwitch -Context $ctx -ExpectedTrialId $argMap.ExpectedTrialId)
         } -OnComplete {
             param($ctrl, $res)
@@ -2538,7 +2575,7 @@ function New-NetFixGuiWindow {
         $c = ([Windows.Window]::GetWindow($this)).Tag
         if (-not (Test-GuiElevationOrPrompt -Ctrl $c)) { return }
         Start-GuiBackgroundTask -Ctrl $c -TaskName 'RollbackProfile' -BusyMessage 'Откат на предыдущий профиль...' -AllowCancel:$false -WorkScript {
-            param($ctx, $argMap, $token, $onProgress)
+            param($ctx, $argMap)
             return (Rollback-TrialProfileSwitch -Context $ctx -ExpectedTrialId $argMap.ExpectedTrialId -Reason 'Отклонено пользователем в GUI')
         } -OnComplete {
             param($ctrl, $res)
@@ -2553,7 +2590,7 @@ function New-NetFixGuiWindow {
         if (-not (Test-GuiElevationOrPrompt -Ctrl $c)) { return }
         $target = -not [bool](Get-GuiProp $c.LastStatus 'AutoHostlist' $false)
         Start-GuiBackgroundTask -Ctrl $c -TaskName 'ToggleAhl' -BusyMessage 'Переключение autohostlist...' -AllowCancel:$false -Arguments @{ Enabled = $target } -WorkScript {
-            param($ctx, $argMap, $token, $onProgress)
+            param($ctx, $argMap)
             Set-AutoHostlist -Enabled ([bool]$argMap['Enabled']) -Context $ctx
         }
     })
@@ -2563,7 +2600,7 @@ function New-NetFixGuiWindow {
         if (-not (Test-GuiElevationOrPrompt -Ctrl $c)) { return }
         if ([Windows.MessageBox]::Show($c.Window, 'Очистить автосписок доменов?', 'Очистка списка', 'YesNo', 'Warning', 'No') -ne 'Yes') { return }
         Start-GuiBackgroundTask -Ctrl $c -TaskName 'ClearAhl' -BusyMessage 'Очистка autohostlist...' -AllowCancel:$false -WorkScript {
-            param($ctx, $argMap, $token, $onProgress)
+            param($ctx)
             Clear-AutoHostlist -RestartServiceIfActive -Context $ctx
         }
     })
@@ -2577,7 +2614,7 @@ function New-NetFixGuiWindow {
         }
         if (-not (Test-GuiElevationOrPrompt -Ctrl $c)) { return }
         Start-GuiBackgroundTask -Ctrl $c -TaskName 'MoveExclude' -BusyMessage "Исключение домена $dom..." -AllowCancel:$false -Arguments @{ Domain = $dom } -WorkScript {
-            param($ctx, $argMap, $token, $onProgress)
+            param($ctx, $argMap)
             Remove-DomainFromAutoHostlist -Domain $argMap['Domain'] -AddToExclude -RestartServiceIfActive -Context $ctx
         }
     })
@@ -2588,7 +2625,7 @@ function New-NetFixGuiWindow {
         if ([string]::IsNullOrWhiteSpace($rawDom)) { return }
         if (-not (Test-GuiElevationOrPrompt -Ctrl $c)) { return }
         Start-GuiBackgroundTask -Ctrl $c -TaskName 'AddGeneral' -BusyMessage "Добавление $rawDom в обход..." -AllowCancel:$false -Arguments @{ Domain = $rawDom.Trim() } -WorkScript {
-            param($ctx, $argMap, $token, $onProgress)
+            param($ctx, $argMap)
             $d = Test-NetFixHostName $argMap['Domain']
             $added = Add-DomainToUserList -ListFileName 'list-general-user.txt' -Domain $d -RestartServiceIfActive -Context $ctx
             if ($added) { return "Домен $d добавлен в list-general-user.txt." }
@@ -2626,7 +2663,7 @@ function New-NetFixGuiWindow {
             Lines    = $lines
             ExpectedHash = $c.EditorHash
         } -WorkScript {
-            param($ctx, $argMap, $token, $onProgress)
+            param($ctx, $argMap)
             $cnt = Save-UserList -ListFileName $argMap['FileName'] -Lines $argMap['Lines'] -ExpectedHash $argMap.ExpectedHash -RestartServiceIfActive -Context $ctx
             return $cnt
         } -OnComplete {
@@ -2643,7 +2680,7 @@ function New-NetFixGuiWindow {
         if ($null -eq $sel) { return }
         if (-not (Test-GuiElevationOrPrompt -Ctrl $c)) { return }
         Start-GuiBackgroundTask -Ctrl $c -TaskName 'DiscordTpl' -BusyMessage "Применение шаблона Discord UDP ($($sel.Label))..." -AllowCancel:$false -Arguments @{ Key = [string]$sel.Key } -WorkScript {
-            param($ctx, $argMap, $token, $onProgress)
+            param($ctx, $argMap)
             Set-DiscordUdpTemplate -TemplateKey $argMap['Key'] -NoConfirm -Context $ctx
         }
     })
@@ -2652,7 +2689,7 @@ function New-NetFixGuiWindow {
     $controls['CheckDohResolversButton'].Add_Click({
         $c = ([Windows.Window]::GetWindow($this)).Tag
         Start-GuiBackgroundTask -Ctrl $c -TaskName 'CheckDoh' -BusyMessage 'Проверка DoH-резолверов...' -AllowCancel:$true -WorkScript {
-            param($ctx, $argMap, $token, $onProgress)
+            param($ctx, $argMap, $token)
             return @(Test-DnsServerSet -Context $ctx -DohUrls $ctx.Resolvers -UdpServers @() -CancellationToken $token)
         } -OnComplete {
             param($ctrl, $res)
@@ -2673,7 +2710,7 @@ function New-NetFixGuiWindow {
             Mode     = $modeVal
             Resolver = $resUrl
         } -WorkScript {
-            param($ctx, $argMap, $token, $onProgress)
+            param($ctx, $argMap)
             Set-NetFixBrowser -Browser $argMap['Browser'] -Mode $argMap['Mode'] -Resolver $argMap['Resolver'] -SkipConfirm -Context $ctx
         }
     }
@@ -2684,7 +2721,7 @@ function New-NetFixGuiWindow {
         param([string]$only, $c)
         if (-not (Test-GuiElevationOrPrompt -Ctrl $c)) { return }
         Start-GuiBackgroundTask -Ctrl $c -TaskName ("UndoDoh_$only") -BusyMessage 'Отключение DoH-политик NetFix...' -AllowCancel:$false -Arguments @{ Only = $only } -WorkScript {
-            param($ctx, $argMap, $token, $onProgress)
+            param($ctx, $argMap)
             Undo-Policies -Only $argMap['Only'] -Context $ctx
             return 'Политики DoH отключены.'
         }
@@ -2698,17 +2735,12 @@ function New-NetFixGuiWindow {
         $c = ([Windows.Window]::GetWindow($this)).Tag
         Start-GuiBackgroundTask -Ctrl $c -TaskName 'CheckUpdate' -BusyMessage 'Проверка обновлений NetFix на GitHub…' -AllowCancel:$true -WorkScript {
             param($ctx, $argMap, $token, $onProgress)
+            [void](Read-State -Context $ctx)
             return (Invoke-NoVpnNetFixUpdate -Context $ctx -CheckOnly -OnProgress $onProgress -CancellationToken $token)
         } -OnComplete {
             param($ctrl, $res)
             $tb = $ctrl.Controls['NetFixUpdateStatusText']
-            if ($res.Mode -eq 'NoRepo') {
-                $tb.Text = $res.Message
-            } elseif ($res.UpToDate) {
-                $tb.Text = "Установлена актуальная версия $($res.CurrentVersion) (последний релиз: $($res.Version))."
-            } else {
-                $tb.Text = "Доступна новая версия $($res.Version) ($($res.Tag)). $($res.Notes)"
-            }
+            $tb.Text = $res.Message
         }
     })
 
@@ -2728,7 +2760,7 @@ function New-NetFixGuiWindow {
             param($ctrl, $res)
             $tb = $ctrl.Controls['NetFixUpdateStatusText']
             if ($res.UpToDate) {
-                $tb.Text = "Установлена актуальная версия $($res.CurrentVersion)."
+                $tb.Text = $res.Message
             } elseif ($res.Mode -eq 'StagedNoInstall') {
                 $tb.Text = "Новая версия $($res.Version) проверена и распакована в $($res.ReadyDir)."
             } elseif ($res.Ok) {
@@ -2829,7 +2861,7 @@ function New-NetFixGuiWindow {
         $c = ([Windows.Window]::GetWindow($this)).Tag
         if (-not (Test-GuiElevationOrPrompt -Ctrl $c)) { return }
         Start-GuiBackgroundTask -Ctrl $c -TaskName 'ConfirmZapret' -BusyMessage 'Закрепление нового движка zapret...' -AllowCancel:$false -WorkScript {
-            param($ctx, $argMap, $token, $onProgress)
+            param($ctx, $argMap)
             return (Confirm-ZapretEngine -Context $ctx -ExpectedRunId $argMap.ExpectedRunId)
         } -OnComplete {
             param($ctrl, $res)
@@ -2843,7 +2875,7 @@ function New-NetFixGuiWindow {
         $c = ([Windows.Window]::GetWindow($this)).Tag
         if (-not (Test-GuiElevationOrPrompt -Ctrl $c)) { return }
         Start-GuiBackgroundTask -Ctrl $c -TaskName 'RollbackZapret' -BusyMessage 'Откат к прежнему движку zapret...' -AllowCancel:$false -WorkScript {
-            param($ctx, $argMap, $token, $onProgress)
+            param($ctx, $argMap)
             return (Restore-PreviousZapretEngine -Context $ctx -ExpectedRunId $argMap.ExpectedRunId)
         } -OnComplete {
             param($ctrl, $res)

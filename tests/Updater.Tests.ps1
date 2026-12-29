@@ -104,6 +104,13 @@ function New-MockZapretEngineDir {
 
 Describe 'R3: Обновление без VPN (codeload + api) и подкидывание нового zapret' {
 
+    BeforeEach {
+        # Только для вымышленного тега локального сервера. Настоящие подписи проверяет Release.Tests.ps1.
+        Mock Assert-NetFixReleaseSignature {} -ParameterFilter {
+            $Commit -ceq ('b' * 40) -and $Tag -ceq 'v2.3.0' -and $Repo -ceq 'Patobann/NetFix-FriendPack' -and $Bundle.fixtureHash -ceq $SumsSHA
+        }
+    }
+
     Context 'Однокликовое обновление NetFix без VPN (Invoke-NoVpnNetFixUpdate)' {
 
         It 'загружает релиз через codeload.github.com, сверяет SHA256SUMS.txt через api.github.com, не обращается к release-assets и сохраняет настройки' {
@@ -127,6 +134,7 @@ Describe 'R3: Обновление без VPN (codeload + api) и подкиды
 
                 $res = Invoke-NoVpnNetFixUpdate -Context $ctx -NoConfirm -ApplyInSandbox
                 $res.Ok | Should Be $true
+                Assert-MockCalled Assert-NetFixReleaseSignature -Times 1 -Exactly -Scope It
                 $res.Mode | Should Be 'AppliedInSandbox'
                 $res.Version | Should Be ([version]'2.3.0')
                 $res.RunId | Should Not Be $oldRunId
@@ -172,6 +180,7 @@ Describe 'R3: Обновление без VPN (codeload + api) и подкиды
                 try {
                     $ctx.EndpointConfig = $s1.EndpointConfig
                     { Invoke-NoVpnNetFixUpdate -Context $ctx -NoConfirm -ApplyInSandbox } | Should Throw
+                    $s1.Codeload.HitCount() | Should Be 1
                 } finally { $s1.Stop() }
 
                 # 2. Лишний непроверенный файл в архиве
@@ -183,6 +192,7 @@ Describe 'R3: Обновление без VPN (codeload + api) и подкиды
                 try {
                     $ctx.EndpointConfig = $s2.EndpointConfig
                     { Invoke-NoVpnNetFixUpdate -Context $ctx -NoConfirm -ApplyInSandbox } | Should Throw
+                    $s2.Codeload.HitCount() | Should Be 1
                 } finally { $s2.Stop() }
 
                 # 3. Файл, заявленный в SHA256SUMS.txt, удалён из архива
@@ -194,6 +204,7 @@ Describe 'R3: Обновление без VPN (codeload + api) и подкиды
                 try {
                     $ctx.EndpointConfig = $s3.EndpointConfig
                     { Invoke-NoVpnNetFixUpdate -Context $ctx -NoConfirm -ApplyInSandbox } | Should Throw
+                    $s3.Codeload.HitCount() | Should Be 1
                 } finally { $s3.Stop() }
 
                 # 4. Несовпадение версии в scripts/NetFix.ps1 (2.1.9 вместо 2.3.0)
@@ -202,6 +213,7 @@ Describe 'R3: Обновление без VPN (codeload + api) и подкиды
                 try {
                     $ctx.EndpointConfig = $s4.EndpointConfig
                     { Invoke-NoVpnNetFixUpdate -Context $ctx -NoConfirm -ApplyInSandbox } | Should Throw
+                    $s4.Codeload.HitCount() | Should Be 1
                 } finally { $s4.Stop() }
 
                 # 5. Недействительная подпись драйвера WinDivert64.sys
@@ -211,6 +223,7 @@ Describe 'R3: Обновление без VPN (codeload + api) и подкиды
                     $ctx.EndpointConfig = $s5.EndpointConfig
                     $ctx.SignatureVerifier = { param($p) [pscustomobject]@{ Valid = $false; Status = 'HashMismatch' } }
                     { Invoke-NoVpnNetFixUpdate -Context $ctx -NoConfirm -ApplyInSandbox } | Should Throw
+                    $s5.Codeload.HitCount() | Should Be 1
                 } finally {
                     $s5.Stop()
                 }
@@ -338,6 +351,7 @@ Describe 'R3: Обновление без VPN (codeload + api) и подкиды
 
                     # (a) Загруженный релиз NetFix
                     $cRel = Import-ZapretCandidate -Context $ctx -SourceKind 'NetFixRelease'
+                    Assert-MockCalled Assert-NetFixReleaseSignature -Times 1 -Exactly -Scope It
                     $cRel.Layout | Should Be 'NetFixPack'
                     $cRel.EngineVersion | Should Be '2.3.0'
 

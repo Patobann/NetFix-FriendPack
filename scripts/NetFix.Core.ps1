@@ -3,7 +3,7 @@ Set-StrictMode -Version Latest
 
 $script:Utf8 = [Text.UTF8Encoding]::new($false)
 $script:Utf8Bom = [Text.UTF8Encoding]::new($true)
-$script:NetFixDefaultAppVersion = '2.2.1'
+$script:NetFixDefaultAppVersion = '2.2.2'
 $script:NetFixDefaultResolvers = @(
     'https://dns.google/dns-query',
     'https://cloudflare-dns.com/dns-query',
@@ -125,9 +125,9 @@ function New-ProductionServiceRunner {
             $procId = 0
             try {
                 $wmiName = $Name -replace "'", "''"
-                $wmi = Get-CimInstance -ClassName Win32_Service -Filter "Name='$wmiName'" -ErrorAction SilentlyContinue
+                $wmi = Get-CimInstance -ClassName Win32_Service -Filter "Name='$wmiName'" -OperationTimeoutSec 5 -ErrorAction Stop
                 if ($wmi -and $wmi.ProcessId) { $procId = [int]$wmi.ProcessId }
-            } catch {}
+            } catch { Write-Verbose 'Не удалось получить идентификатор процесса службы.' }
             return [pscustomobject]@{
                 Mode           = $mode
                 Image          = [string]$v.ImagePath
@@ -363,23 +363,26 @@ function New-ProductionProxyProvider {
         $pe = $false
         $ps = ''
         $po = ''
+        $unavailable = $false
         try {
             $regPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
-            if (Test-Path -LiteralPath $regPath) {
-                $props = Get-ItemProperty -LiteralPath $regPath -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath $regPath -ErrorAction Stop) {
+                $props = Get-ItemProperty -LiteralPath $regPath -ErrorAction Stop
                 if ($props) {
                     if ($props.PSObject.Properties.Name -contains 'ProxyEnable') { $pe = ([int]$props.ProxyEnable -ne 0) }
                     if ($props.PSObject.Properties.Name -contains 'ProxyServer' -and $null -ne $props.ProxyServer) { $ps = [string]$props.ProxyServer }
                     if ($props.PSObject.Properties.Name -contains 'ProxyOverride' -and $null -ne $props.ProxyOverride) { $po = [string]$props.ProxyOverride }
                 }
             }
-        } catch {}
+        } catch { $unavailable = $true }
         $envHttp = [string]([Environment]::GetEnvironmentVariable('HTTP_PROXY'))
         $envHttps = [string]([Environment]::GetEnvironmentVariable('HTTPS_PROXY'))
         $ps = Format-NetFixProxyAddress $ps
         $envHttp = Format-NetFixProxyAddress $envHttp
         $envHttps = Format-NetFixProxyAddress $envHttps
-        $disp = if ($pe -and $ps) {
+        $disp = if ($unavailable) {
+            'Системные настройки прокси недоступны'
+        } elseif ($pe -and $ps) {
             "ProxyEnable=1 ($ps)"
         } elseif ($envHttp -or $envHttps) {
             $eVal = if ($envHttps) { $envHttps } else { $envHttp }
@@ -388,6 +391,7 @@ function New-ProductionProxyProvider {
             'ProxyEnable=0 (прямое подключение)'
         }
         return [pscustomobject]@{
+            Unavailable   = $unavailable
             ProxyEnable   = $pe
             ProxyServer   = $ps
             ProxyOverride = if ($po) { '[список скрыт]' } else { '' }
@@ -1543,6 +1547,22 @@ function Resume-Previous {
     Say 'Подтверждены исходный режим и состояние службы zapret.' OK $ctx
 }
 
+function Restore-NetFixFileChange {
+    param($Changed)
+    $why = ''
+    # Не затираем изменения, появившиеся между записью NetFix и откатом.
+    for ($i = $changed.Count - 1; $i -ge 0; $i--) {
+        $item = $changed[$i]
+        try {
+            Assert-PlainPath $item.Path
+            Test-NetFixFileHash -Path $item.Path -Expected $item.Hash
+            if ($item.Existed) { Write-NetFixBytes -Path $item.Path -Bytes $item.Previous }
+            else { [IO.File]::Delete($item.Path) }
+        } catch { $why += " Не восстановлен $($item.Path). $($_.Exception.Message)" }
+    }
+    return $why
+}
+
 function Sync-RescueFiles {
     param([psobject]$Context = $null)
     $ctx = Resolve-NetFixContext $Context
@@ -1574,15 +1594,7 @@ function Sync-RescueFiles {
         }
     } catch {
         $why = $_.Exception.Message
-        for ($i = $changed.Count - 1; $i -ge 0; $i--) {
-            $item = $changed[$i]
-            try {
-                Assert-PlainPath $item.Path
-                Test-NetFixFileHash -Path $item.Path -Expected $item.Hash
-                if ($item.Existed) { Write-NetFixBytes -Path $item.Path -Bytes $item.Previous }
-                else { [IO.File]::Delete($item.Path) }
-            } catch { $why += " Не восстановлен $($item.Path). $($_.Exception.Message)" }
-        }
+        $why += Restore-NetFixFileChange $changed
         throw "Ошибка синхронизации копии восстановления. $why"
     }
     return $changed.Count
@@ -1934,7 +1946,9 @@ function Test-Profile {
             throw "Профиль $Name не прошёл проверку winws2, код $($res.ExitCode)."
         }
     } finally {
-        if ([IO.File]::Exists($probe)) { try { [IO.File]::Delete($probe) } catch {} }
+        if ([IO.File]::Exists($probe)) {
+            try { [IO.File]::Delete($probe) } catch { Say 'Не удалось удалить временный файл проверки профиля.' WARN $ctx }
+        }
     }
     Say "Профиль $Name прошёл проверку параметров winws2." OK $ctx
 }
@@ -2008,12 +2022,19 @@ function Test-NetFixDiscordLanAvailable {
     } catch { return $false }
 }
 
+function Assert-NetFixRestartAllowed {
+    param($Context)
+    if ($Context.IsSandbox) { return }
+    $game = Get-Process -Name 'PioneerGame','PioneerGame-d' -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($game) {
+        throw "Чтобы не прервать подключение, закройте запущенную игру ($($game.ProcessName).exe) и повторите действие."
+    }
+}
+
 function Assert-NetFixModeChange {
     param($Context,[string]$Target)
     if ($Context.IsSandbox) { return }
-    if (Get-Process -Name 'PioneerGame','PioneerGame-d' -ErrorAction SilentlyContinue) {
-        throw 'Сейчас запущена ARC Raiders. Закройте игру и повторите действие.'
-    }
+    Assert-NetFixRestartAllowed $Context
     if ($Target -eq 'Discord-LAN') {
         if (-not (Test-NetFixDiscordLanAvailable)) {
             throw 'Для Discord-LAN нужен активный проводной Ethernet с адресом 192.168.x.x. Проверьте подключение или выберите VPN-Safe.'
@@ -2143,7 +2164,7 @@ function Restore-NetFix {
         if (Read-Svc -Name $ctx.ServiceName -Context $ctx) {
             throw 'У службы нет действующего снимка. Автоматическое удаление отменено.'
         }
-        Say 'Активных изменений NetFix 2.1 нет.' OK $ctx
+        Say 'Активных изменений NetFix нет.' OK $ctx
         return
     }
     # Verify the original run while pending update IDs are still available.
@@ -2178,6 +2199,55 @@ function Restore-NetFix {
 function Undo-NetFix {
     param([psobject]$Context = $null)
     Restore-NetFix -Context $Context
+}
+
+function Get-NetFixInstallStamp {
+    param($Context)
+    Assert-PlainPath $Context.StatePath
+    if (-not [IO.File]::Exists($Context.StatePath)) { return 'new' }
+    return Get-FileSha256 $Context.StatePath
+}
+
+function Get-NetFixInstallCommandLine {
+    param($Context, [string]$TargetProfile)
+    $scriptFile = Join-Path $Context.BaseDir 'scripts\NetFix.ps1'
+    Assert-PlainPath $scriptFile
+    if ($TargetProfile -and ($TargetProfile -cnotmatch '^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\z' -or
+        -not $Context.Files.Contains("profiles\$TargetProfile.conf"))) {
+        throw 'Выбранного профиля нет в этой версии NetFix. Обновите список профилей.'
+    }
+    $arguments = '-NoLogo -NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -File "' + $scriptFile + '" -Action Install -GuiPrompt'
+    $arguments += ' -InstallStamp ' + (Get-NetFixInstallStamp -Context $Context)
+    if ($TargetProfile) { $arguments += ' -InstallProfile ' + $TargetProfile }
+    if ($Context.Offline) { $arguments += ' -Offline' }
+    return $arguments
+}
+
+function Invoke-NetFixElevatedInstall {
+    param($Context, [string]$TargetProfile)
+    if ($Context.IsSandbox) { throw 'Запрос прав запрещён в тестовом режиме.' }
+    Test-Extracted -Context $Context
+    $exe = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
+    $arguments = Get-NetFixInstallCommandLine -Context $Context -TargetProfile $TargetProfile
+    try {
+        $child = Start-Process -FilePath $exe -ArgumentList $arguments -Verb RunAs -PassThru -WindowStyle Hidden -ErrorAction Stop
+    } catch {
+        $reason = $_.Exception.GetBaseException()
+        if ($reason -is [ComponentModel.Win32Exception] -and $reason.NativeErrorCode -eq 1223) {
+            throw [OperationCanceledException]::new('Запрос Windows отменён.')
+        }
+        throw "Windows не смогла запустить установку. $($reason.Message)"
+    }
+    # Ждём только установщик. Запущенная им служба должна работать и после закрытия окна.
+    try { $child.WaitForExit(); $code = $child.ExitCode } finally { $child.Dispose() }
+    if ($code -eq 4) { throw [OperationCanceledException]::new('Установка отменена.') }
+    if ($code -eq 5) { return 'Установка не завершена. Причина показана в окне установки.' }
+    if ($code -ne 0) { throw "Установщик завершился с кодом $code. Распакуйте архив целиком и повторите запуск." }
+    [void](Read-State -Context $Context)
+    if (-not $Context.State -or $Context.State.Phase -ne 'Active') {
+        throw [OperationCanceledException]::new('Установка отменена или восстановлена исходная конфигурация.')
+    }
+    return "Установленная версия $($Context.State.AppVersion). Профиль $($Context.State.Profile)."
 }
 
 function Install-NetFix {
@@ -2521,7 +2591,7 @@ function Set-AutoHostlist {
     }
     Verify-Own -Context $ctx
     if ($Enabled) { Assert-NetFixModeChange $ctx $ctx.State.Profile }
-    elseif (-not $ctx.IsSandbox -and (Get-Process -Name 'PioneerGame','PioneerGame-d' -ErrorAction SilentlyContinue)) { throw 'Сейчас запущена ARC Raiders. Закройте игру и повторите действие.' }
+    else { Assert-NetFixRestartAllowed $ctx }
     $prev = Get-StateAutoHostlist $ctx.State
     if ($Enabled -eq $prev) { Say ('Autohostlist уже ' + $(if ($Enabled) { 'включён.' } else { 'выключен.' })) INFO $ctx; return }
     $prof = $ctx.State.Profile
@@ -3014,7 +3084,7 @@ function Invoke-WebProbe {
     $saveTls = [Net.ServicePointManager]::SecurityProtocol
     try {
         $tls = [Net.SecurityProtocolType]::Tls12
-        try { $tls = $tls -bor [Net.SecurityProtocolType]::Tls13 } catch {}
+        if ([Enum]::IsDefined([Net.SecurityProtocolType], 'Tls13')) { $tls = $tls -bor [Net.SecurityProtocolType]::Tls13 }
         [Net.ServicePointManager]::SecurityProtocol = $tls
         if ($Dns) { $client.DefaultRequestHeaders.Accept.ParseAdd('application/dns-message') }
         $nextUri = $Address
@@ -3418,8 +3488,20 @@ function Sync-PackFolder {
         }
         $oldSums = Join-Path $dst 'SHA256SUMS.txt'
         $newSums = Join-Path $ctx.BaseDir 'SHA256SUMS.txt'
-        if (-not [IO.File]::Exists($oldSums) -or -not [IO.File]::Exists((Join-Path $dst 'scripts\NetFix.ps1'))) { return }
+        $launcher = Join-Path $dst 'scripts\NetFix.ps1'
+        if (-not [IO.File]::Exists($oldSums) -or -not [IO.File]::Exists($launcher)) { return }
         Assert-PlainPath $oldSums
+        Assert-PlainPath $launcher
+        if ((Get-Item -LiteralPath $oldSums).Length -gt 2MB -or (Get-Item -LiteralPath $launcher).Length -gt 4MB) {
+            throw 'Неожиданный размер файлов в папке запуска.'
+        }
+        $oldSumsHash = Get-FileSha256 $oldSums
+        $text = [IO.File]::ReadAllText($launcher, $script:Utf8)
+        if ($text -match '(?m)^\$script:AppVersion\s*=\s*''(\d{1,4}\.\d{1,4}\.\d{1,4})''' -and
+            [version]$Matches[1] -gt [version]$ctx.AppVersion) {
+            Say "В папке запуска версия $($Matches[1]) новее установленной. Её файлы оставлены без изменений." INFO $ctx
+            return
+        }
         # Сначала проверяем весь план. Не затираем локальные изменения и не удаляем файлы по старому манифесту.
         $old = @{}
         foreach ($raw in [IO.File]::ReadAllLines($oldSums, $script:Utf8)) {
@@ -3432,6 +3514,7 @@ function Sync-PackFolder {
             $old[$rel] = $hash
         }
         $plan = [ordered]@{}
+        $present = @{}
         $shellFiles = Get-NetFixShellFiles
         foreach ($raw in [IO.File]::ReadAllLines($newSums, $script:Utf8)) {
             if (-not $raw.Trim()) { continue }
@@ -3444,7 +3527,8 @@ function Sync-PackFolder {
             }
             $to = Join-Path $dst $rel
             Assert-PlainPath $to
-            if ([IO.File]::Exists($to)) {
+            $present[$rel] = [IO.File]::Exists($to)
+            if ($present[$rel]) {
                 $current = Get-FileSha256 $to
                 if ($current -ieq $hash) { continue }
                 if ($current -ine $old[$rel]) { throw "Локальные изменения в $rel оставлены без изменений" }
@@ -3453,11 +3537,31 @@ function Sync-PackFolder {
             $plan[$rel] = $hash
         }
         $plan['SHA256SUMS.txt'] = Get-FileSha256 $newSums
-        foreach ($rel in $plan.Keys) {
-            $to = Join-Path $dst $rel
-            if ([IO.File]::Exists($to) -and $rel -ne 'SHA256SUMS.txt') { Test-NetFixFileHash $to $old[$rel] }
-            Write-NetFixBytes -Path $to -Bytes ([IO.File]::ReadAllBytes((Join-Path $ctx.BaseDir $rel)))
-            Test-NetFixFileHash $to $plan[$rel]
+        $old['SHA256SUMS.txt'] = $oldSumsHash
+        $present['SHA256SUMS.txt'] = $true
+        $changed = [Collections.Generic.List[object]]::new()
+        $backupBytes = 0L
+        try {
+            foreach ($rel in $plan.Keys) {
+                $to = Join-Path $dst $rel
+                Assert-PlainPath $to
+                $item = [pscustomobject]@{ Path=$to; Existed=$present[$rel]; Previous=$null; Hash=$plan[$rel] }
+                if ($item.Existed) {
+                    $backupBytes += (Get-Item -LiteralPath $to -ErrorAction Stop).Length
+                    if ($backupBytes -gt 64MB) { throw 'Папка запуска слишком велика для безопасного отката.' }
+                    $item.Previous = [IO.File]::ReadAllBytes($to)
+                    if ((Get-NetFixBytesHash $item.Previous) -ine $old[$rel]) { throw "Файл $rel изменён в другом окне." }
+                } elseif (Test-Path -LiteralPath $to) { throw "В папке запуска уже появился $rel." }
+                $bytes = [IO.File]::ReadAllBytes((Join-Path $ctx.BaseDir $rel))
+                if ((Get-NetFixBytesHash $bytes) -ine $item.Hash) { throw "Изменился исходный файл $rel." }
+                Write-NetFixBytes -Path $to -Bytes $bytes
+                $changed.Add($item)
+                Test-NetFixFileHash $to $item.Hash
+            }
+        } catch {
+            $why = $_.Exception.Message
+            $why += Restore-NetFixFileChange $changed
+            throw $why
         }
         Say "Папка запуска обновлена: $dst." OK $ctx
     } catch {
@@ -3673,6 +3777,18 @@ function Assert-NetFixOriginalListSet {
     }
 }
 
+function Get-NetFixUpdateProfile {
+    param([string]$CurrentProfile, [string[]]$Available)
+    # Сначала проверяем текущий выбор. Перед запуском проверяем сеть повторно.
+    if ($CurrentProfile -in $Available) {
+        if ($CurrentProfile -eq 'VPN-Safe') { return $CurrentProfile }
+        if ($CurrentProfile -ne 'Discord-LAN' -and (Get-NetFixConnectionMode) -eq 'NO_KNOWN_TUN') { return $CurrentProfile }
+    }
+    if ('Discord-LAN' -in $Available -and (Test-NetFixDiscordLanAvailable)) { return 'Discord-LAN' }
+    if ('VPN-Safe' -in $Available) { return 'VPN-Safe' }
+    throw 'В обновлении нет подходящего профиля для текущего подключения. Служба не изменена.'
+}
+
 function Apply-NetFixUpdate {
     param([psobject]$Context = $null, [psobject]$Settings = $null)
     $ctx = Resolve-NetFixContext $Context
@@ -3711,9 +3827,17 @@ function Apply-NetFixUpdate {
         $targetProfile = $Settings.Profile
         $originalLists = Get-NetFixSettingsFileMap $oldRunDir
     } elseif (-not $ctx.IsSandbox) {
-        $targetProfile = if (Test-NetFixDiscordLanAvailable) { 'Discord-LAN' } else { 'VPN-Safe' }
-        $reason = if ($targetProfile -eq 'VPN-Safe') { 'Для текущего подключения выбран профиль для сайтов. ' } else { '' }
-        if (-not (Ask ($reason + "Попробовать обновление с профилем $($targetProfile)? NetFix перезапустит службу и сохранит прежний профиль и списки. Нажмите «Нет», чтобы отменить обновление.") $ctx)) {
+        $incoming = @(Get-AvailableProfiles -Context $ctx -RunDir (Join-Path $ctx.BaseDir 'payload'))
+        $targetProfile = Get-NetFixUpdateProfile -CurrentProfile $oldProfile -Available $incoming
+        $prompt = if ($oldProfile -eq $targetProfile) {
+            "Сохранится ваш профиль $oldProfile."
+        } else {
+            $reason = if ($oldProfile -notin $incoming) { "В новой версии нет профиля $oldProfile." }
+                      else { "Профиль $oldProfile не подходит для текущего подключения." }
+            "$reason Для проверки предлагается $targetProfile."
+        }
+        if ($oldAhl -and $targetProfile -in @('VPN-Safe','Discord-LAN')) { $prompt += ' Автообучение отключится.' }
+        if (-not (Ask "$prompt Обновить NetFix и перезапустить службу? Списки сохранятся. Вы сможете отменить изменения после проверки." $ctx)) {
             Say 'Обновление отменено до изменения службы.' INFO $ctx
             $ctx | Add-Member -NotePropertyName UpdateCancelled -NotePropertyValue $true -Force
             return
@@ -3727,9 +3851,7 @@ function Apply-NetFixUpdate {
         else { Copy-Engine -SkipRescueSync -Context $ctx }
         $avail = @(Get-AvailableProfiles -Context $ctx -RunDir $newRunDir)
         if ($targetProfile -notin $avail) {
-            if ($Settings -or $targetProfile -in @('VPN-Safe','Discord-LAN')) { throw "Обновление не содержит $targetProfile. Смена режима отменена." }
-            $targetProfile = Get-DefaultProfile -Context $ctx
-            Say "Прежний профиль $oldProfile отсутствует в новой версии; выбран $targetProfile." WARN $ctx
+            throw "В подготовленном пакете нет выбранного профиля $targetProfile. Обновление отменено."
         }
         $targetAhl = $oldAhl -and ($targetProfile -notin @('VPN-Safe','Discord-LAN'))
         if ($Settings) { $targetAhl = $Settings.AutoHostlist }
@@ -3748,6 +3870,7 @@ function Apply-NetFixUpdate {
         }
         Test-Profile -Name $targetProfile -AutoHostlist $targetAhl -Context $ctx
         Set-ActiveProfile -Name $targetProfile -AutoHostlist $targetAhl -Context $ctx
+        Assert-NetFixModeChange $ctx $targetProfile
     } catch {
         $err = $_.Exception.Message
         $ctx.RunDir = $oldRunDir
@@ -4101,7 +4224,7 @@ function Invoke-NetFixRecovery {
 }
 
 function Get-NetFixStatus {
-    param([psobject]$Context = $null)
+    param([psobject]$Context = $null, [ref]$AutoHostlistDomains)
     $ctx = Resolve-NetFixContext $Context
     $errMsg = ''
     $state = $null
@@ -4141,16 +4264,19 @@ function Get-NetFixStatus {
     $ahl = $installed -and (Get-StateAutoHostlist $state)
     $ahlDomains = @()
     if ($ctx.RunDir) {
-        try { $ahlDomains = @(Get-AutoHostlistDomains -Context $ctx) } catch {}
+        try { $ahlDomains = @(Get-AutoHostlistDomains -Context $ctx) } catch { $ahlDomains = $null }
     }
+    # Возвращаем домены только окну. Снимки статуса не должны содержать историю посещений.
+    if ($null -ne $AutoHostlistDomains) { $AutoHostlistDomains.Value = $ahlDomains }
     $discTpl = $null
     if ($ctx.RunDir) {
-        try { $discTpl = Get-ActiveDiscordUdpTemplate -Context $ctx } catch {}
+        try { $discTpl = Get-ActiveDiscordUdpTemplate -Context $ctx } catch { Write-Verbose 'Текущий шаблон Discord недоступен.' }
     }
     $wd = $null
-    try { $wd = Get-WinDivertInfo -Context $ctx } catch {}
+    $wdUnavailable = $false
+    try { $wd = Get-WinDivertInfo -Context $ctx } catch { $wdUnavailable = $true }
     $proxy = $null
-    try { $proxy = $ctx.ProxyProvider.GetActiveProxy() } catch {}
+    try { $proxy = $ctx.ProxyProvider.GetActiveProxy() } catch { Write-Verbose 'Не удалось прочитать параметры прокси.' }
 
     return [pscustomobject]@{
         Phase              = $phase
@@ -4161,14 +4287,15 @@ function Get-NetFixStatus {
         Profile            = if ($installed) { [string]$state.Profile } else { '' }
         PreviousProfile    = if ($installed -and ($state.PSObject.Properties.Name -contains 'PreviousProfile')) { [string]$state.PreviousProfile } else { '' }
         AutoHostlist       = $ahl
-        AutoHostlistCount  = $ahlDomains.Count
+        AutoHostlistCount  = if ($null -ne $ahlDomains) { $ahlDomains.Count } else { $null }
         DiscordUdpTemplate = $discTpl
         DiscordUdpLabel    = if ($discTpl) { [string]$discTpl.Label } else { '' }
         Policies           = @(if ($installed -and $state.Policies) { $state.Policies })
         WinDivert          = $wd
+        WinDivertUnavailable = $wdUnavailable
         ProxyStatus        = $proxy
         AppVersion         = [string]$ctx.AppVersion
-        InstalledVersion   = if ($installed -and ($state.PSObject.Properties.Name -contains 'AppVersion')) { [string]$state.AppVersion } else { '' }
+        InstalledVersion   = if ($phase -eq 'Active' -and $svc -and -not $errMsg -and ($state.PSObject.Properties.Name -contains 'AppVersion')) { [string]$state.AppVersion } else { '' }
         RunDir             = if ($ctx.RunDir) { [string]$ctx.RunDir } else { '' }
         EngineRoot         = [string]$ctx.EngineRoot
         IsElevated         = (Test-NetFixIsElevated)

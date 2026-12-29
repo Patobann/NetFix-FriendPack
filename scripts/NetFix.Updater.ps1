@@ -149,7 +149,7 @@ function Invoke-UpdaterProgress {
             Percent   = $Percent
             Timestamp = [DateTime]::UtcNow.ToString('o')
         })
-    } catch {}
+    } catch { Write-Verbose "Не удалось показать ход обновления ($Stage)." }
 }
 
 function Test-UpdaterCancelled {
@@ -303,9 +303,8 @@ function Save-UpdaterState {
     }
 }
 
-function Get-UpdaterCurrentVersion {
+function Get-UpdaterPackageVersion {
     param($Context)
-    $best = [version]'0.0.0'
     $appVerStr = [string](Get-UpdaterContextProperty $Context 'AppVersion' '')
     if (-not $appVerStr -and (Get-Variable -Name AppVersion -Scope Script -ErrorAction SilentlyContinue)) {
         $appVerStr = [string]$script:AppVersion
@@ -322,16 +321,47 @@ function Get-UpdaterCurrentVersion {
             }
         }
     }
-    if ($appVerStr -cmatch '^\d{1,4}\.\d{1,4}\.\d{1,4}$') {
-        $v = [version]$appVerStr
-        if ($v -gt $best) { $best = $v }
+    if ($appVerStr -cmatch '^\d{1,4}\.\d{1,4}\.\d{1,4}\z') { return [version]$appVerStr }
+    return [version]'0.0.0'
+}
+
+function Get-UpdaterCurrentVersion {
+    param($Context)
+    $state = Get-UpdaterContextProperty $Context 'State'
+    if ($state -and $state.Phase -eq 'Active') {
+        $installed = [string](Get-UpdaterContextProperty $state 'AppVersion' '')
+        if ($installed -cmatch '^\d{1,4}\.\d{1,4}\.\d{1,4}\z') { return [version]$installed }
+        # В старых журналах версия отсутствует. Версия распакованной папки не доказывает обновление.
+        return [version]'0.0.0'
     }
-    $st = Get-UpdaterContextProperty $Context 'State' $null
-    if ($st -and $st.PSObject.Properties['AppVersion'] -and [string]$st.AppVersion -cmatch '^\d{1,4}\.\d{1,4}\.\d{1,4}$') {
-        $sv = [version]([string]$st.AppVersion)
-        if ($sv -gt $best) { $best = $sv }
+    return Get-UpdaterPackageVersion $Context
+}
+
+function Get-NetFixUpdateMessage {
+    param($Context, $Info)
+    $folder = Get-UpdaterPackageVersion $Context
+    $current = Get-UpdaterCurrentVersion $Context
+    $latest = $Info.Version
+    $state = Get-UpdaterContextProperty $Context 'State'
+    if (-not $state -or $state.Phase -eq 'Restored') {
+        $hint = if ($Info.UpToDate) { 'Для установки откройте START.bat.' } else { "Можно скачать версию $latest." }
+        return "Служба не установлена. Версия в этой папке — $folder. $hint"
     }
-    return $best
+    if ($state.Phase -ne 'Active') { return 'Сначала завершите предыдущую операцию или выполните восстановление.' }
+    if (Get-UpdaterContextProperty $Context 'ServiceRunner') {
+        try { $service = Assert-Owned -Context $Context } catch { $service = $null }
+        if (-not $service) {
+            return "Не удалось подтвердить установку службы. Проверьте её состояние на вкладке «Обзор и служба». На GitHub доступна версия $latest."
+        }
+    }
+    $message = if ($current -eq [version]'0.0.0') { 'Не удалось определить версию службы.' } else { "Установлена версия $current." }
+    if ($latest -gt $current) { $message += " Доступна версия $latest." }
+    else { $message += ' Новых версий на GitHub нет.' }
+    $base = Get-UpdaterContextProperty $Context 'BaseDir'
+    if ($folder -gt $current -and $folder -ge $latest -and $base -and [IO.Directory]::Exists((Join-Path $base 'payload'))) {
+        $message += " Для установки $folder из этой папки нажмите «Установить / Обновить службу» в START.bat."
+    }
+    return $message
 }
 
 function Get-UpdaterRepo {
@@ -420,9 +450,19 @@ function Test-GitHubReleaseUri {
     param(
         [Parameter(Mandatory = $true)][uri]$Uri,
         $EndpointConfig = $null,
-        [switch]$ForNetFixUpdate
+        [switch]$ForNetFixUpdate,
+        [string]$AttestationRepositoryId = ''
     )
 
+    if ($AttestationRepositoryId) {
+        if (-not $ForNetFixUpdate -or $AttestationRepositoryId -cnotmatch '^[1-9][0-9]{0,18}\z' -or
+            -not $Uri.IsAbsoluteUri -or $Uri.Scheme -cne 'https' -or $Uri.Port -ne 443 -or $Uri.UserInfo -or $Uri.Fragment -or
+            $Uri.Host -cne 'tmaproduction.blob.core.windows.net' -or
+            $Uri.AbsolutePath -cnotmatch "^/attestations/$AttestationRepositoryId/[0-9]{4}/[0-9]{2}/[0-9]{2}/[0-9]+\.json\.sn\z") {
+            throw 'Недопустимый адрес подписи GitHub.'
+        }
+        return
+    }
     if ($null -eq $Uri -or -not [string]::IsNullOrEmpty($Uri.UserInfo)) {
         throw "Недопустимый адрес загрузки: $Uri"
     }
@@ -447,7 +487,7 @@ function Test-GitHubReleaseUri {
                     try {
                         $bUri = [uri]([string]$ep.$bProp)
                         $allowedBases += $bUri.Authority.ToLowerInvariant()
-                    } catch {}
+                    } catch { throw 'Некорректный адрес тестового сервера NetFix.' }
                 }
             }
             if ($allowedBases.Count -gt 0 -and ($Uri.Authority.ToLowerInvariant() -notin $allowedBases)) {
@@ -521,19 +561,21 @@ function Invoke-GitHubDownload {
         $Context = $null,
         $EndpointConfig = $null,
         [switch]$ForNetFixUpdate,
+        [string]$AttestationRepositoryId = '',
         [scriptblock]$OnProgress = $null,
         $CancellationToken = $null
     )
 
     Add-Type -AssemblyName System.Net.Http
+    if ($AttestationRepositoryId -and ($MaxRedirects -ne 0 -or $DestPath -or -not $DirectOnly)) { throw 'Недопустимый запрос подписи.' }
     $ep = if ($null -ne $EndpointConfig) { $EndpointConfig } else { Get-UpdaterEndpointConfig $Context }
-    $appVer = [string](Get-UpdaterCurrentVersion $Context)
+    $appVer = [string](Get-UpdaterPackageVersion $Context)
     $utf8 = Get-UpdaterUtf8NoBom
 
     $saveTls = [Net.ServicePointManager]::SecurityProtocol
     try {
         $tls = [Net.SecurityProtocolType]::Tls12
-        try { $tls = $tls -bor [Net.SecurityProtocolType]::Tls13 } catch {}
+        if ([Enum]::IsDefined([Net.SecurityProtocolType], 'Tls13')) { $tls = $tls -bor [Net.SecurityProtocolType]::Tls13 }
         [Net.ServicePointManager]::SecurityProtocol = $tls
 
         $proxyModes = @($false)
@@ -576,6 +618,9 @@ function Invoke-GitHubDownload {
                 $client = [Net.Http.HttpClient]::new($handler)
                 $client.Timeout = [TimeSpan]::FromSeconds($TimeoutSec)
                 $client.DefaultRequestHeaders.UserAgent.ParseAdd("NetFix-FriendPack-Updater/$appVer")
+                if ($ForNetFixUpdate -and $Url.Host -eq 'api.github.com') {
+                    $client.DefaultRequestHeaders.Add('X-GitHub-Api-Version', '2022-11-28')
+                }
                 if ($Accept) {
                     $client.DefaultRequestHeaders.Accept.ParseAdd($Accept)
                 }
@@ -584,9 +629,9 @@ function Invoke-GitHubDownload {
                 for ($hop = 0; $hop -le $MaxRedirects; $hop++) {
                     Test-UpdaterCancelled $CancellationToken
                     $curUri = $u
-                    Test-GitHubReleaseUri -Uri $u -EndpointConfig $ep -ForNetFixUpdate:$ForNetFixUpdate
+                    Test-GitHubReleaseUri -Uri $u -EndpointConfig $ep -ForNetFixUpdate:$ForNetFixUpdate -AttestationRepositoryId $AttestationRepositoryId
 
-                    if ($ep.PSObject.Properties['OnRequest'] -and $ep.OnRequest -is [scriptblock]) {
+                    if (-not $AttestationRepositoryId -and $ep.PSObject.Properties['OnRequest'] -and $ep.OnRequest -is [scriptblock]) {
                         $reqNote = [pscustomobject]@{
                             Uri          = $u
                             Url          = $u.AbsoluteUri
@@ -701,7 +746,9 @@ function Invoke-GitHubDownload {
                             }
                         Test-UpdaterCancelled $CancellationToken
                         if ($null -ne $cl -and $n -ne $cl) { throw "Ответ получен не полностью ($n из $cl Б)." }
-                            $txt = $utf8.GetString($ms.ToArray())
+                            $txt = if ($AttestationRepositoryId) {
+                                ConvertFrom-NetFixAttestationBlock -Data $ms.ToArray() -CancellationToken $activeToken
+                            } else { $utf8.GetString($ms.ToArray()) }
                             return [pscustomobject]@{ StatusCode = 200; Location = ''; Text = $txt; Bytes = $n }
                         } finally {
                             $ms.Dispose()
@@ -712,6 +759,7 @@ function Invoke-GitHubDownload {
                 }
             } catch {
                 Test-UpdaterCancelled $CancellationToken
+                if ($AttestationRepositoryId) { throw 'Не удалось получить подпись с сервера GitHub.' }
                 if ($cancel -and $cancel.IsCancellationRequested) { throw "Время чтения ответа GitHub истекло ($TimeoutSec с)." }
                 if ($_.Exception.Message -match 'запрещено|Недопустимый|Превышен|не совпадает|не полностью|слишком большой') {
                     $lastErr = $_.Exception.Message
@@ -736,6 +784,377 @@ function Invoke-GitHubDownload {
     } finally {
         [Net.ServicePointManager]::SecurityProtocol = $saveTls
     }
+}
+
+# Поддерживаем профиль подписанных выпусков NetFix (Sigstore v0.3, DSSE, Rekor v1).
+# Открытые ключи берём из проверенного TUF trusted_root, а не из скачанного комплекта.
+# Обновлять вместе с проверкой реальных выпусков через gh attestation verify.
+function Get-NetFixSigningTrust {
+    return @{
+        FulcioRoot = 'MIIB9zCCAXygAwIBAgIUALZNAPFdxHPwjeDloDwyYChAO/4wCgYIKoZIzj0EAwMwKjEVMBMGA1UEChMMc2lnc3RvcmUuZGV2MREwDwYDVQQDEwhzaWdzdG9yZTAeFw0yMTEwMDcxMzU2NTlaFw0zMTEwMDUxMzU2NThaMCoxFTATBgNVBAoTDHNpZ3N0b3JlLmRldjERMA8GA1UEAxMIc2lnc3RvcmUwdjAQBgcqhkjOPQIBBgUrgQQAIgNiAAT7XeFT4rb3PQGwS4IajtLk3/OlnpgangaBclYpsYBr5i+4ynB07ceb3LP0OIOZdxexX69c5iVuyJRQ+Hz05yi+UF3uBWAlHpiS5sh0+H2GHE7SXrk1EC5m1Tr19L9gg92jYzBhMA4GA1UdDwEB/wQEAwIBBjAPBgNVHRMBAf8EBTADAQH/MB0GA1UdDgQWBBRYwB5fkUWlZql6zJChkyLQKsXF+jAfBgNVHSMEGDAWgBRYwB5fkUWlZql6zJChkyLQKsXF+jAKBggqhkjOPQQDAwNpADBmAjEAj1nHeXZp+13NWBNa+EDsDP8G1WWg1tCMWP/WHPqpaVo0jhsweNFZgSs0eE7wYI4qAjEA2WB9ot98sIkoF3vZYdd3/VtWB5b9TNMea7Ix/stJ5TfcLLeABLE4BNJOsQ4vnBHJ'
+        FulcioIssuer = 'MIICGjCCAaGgAwIBAgIUALnViVfnU0brJasmRkHrn/UnfaQwCgYIKoZIzj0EAwMwKjEVMBMGA1UEChMMc2lnc3RvcmUuZGV2MREwDwYDVQQDEwhzaWdzdG9yZTAeFw0yMjA0MTMyMDA2MTVaFw0zMTEwMDUxMzU2NThaMDcxFTATBgNVBAoTDHNpZ3N0b3JlLmRldjEeMBwGA1UEAxMVc2lnc3RvcmUtaW50ZXJtZWRpYXRlMHYwEAYHKoZIzj0CAQYFK4EEACIDYgAE8RVS/ysH+NOvuDZyPIZtilgUF9NlarYpAd9HP1vBBH1U5CV77LSS7s0ZiH4nE7Hv7ptS6LvvR/STk798LVgMzLlJ4HeIfF3tHSaexLcYpSASr1kS0N/RgBJz/9jWCiXno3sweTAOBgNVHQ8BAf8EBAMCAQYwEwYDVR0lBAwwCgYIKwYBBQUHAwMwEgYDVR0TAQH/BAgwBgEB/wIBADAdBgNVHQ4EFgQU39Ppz1YkEZb5qNjpKFWixi4YZD8wHwYDVR0jBBgwFoAUWMAeX5FFpWapesyQoZMi0CrFxfowCgYIKoZIzj0EAwMDZwAwZAIwPCsQK4DYiZYDPIaDi5HFKnfxXx6ASSVmERfsynYBiX2X6SJRnZU84/9DZdnFvvxmAjBOt6QpBlc4J/0DxvkTCqpclvziL6BCCPnjdlIB3Pu3BxsPmygUY7Ii2zbdCdliiow='
+        IssuerKeyHash = 'w1XuU9aeaKreBOXGzCAs+sEfvKpn6aK6emTO0q7IzNA='
+        RekorPoint = 'BNhtmPtrWm3U1eQXBogSMdGvXwBcK5AW5i0hrZLOC96l+smGNM7nwZ4QvFK/4sueRoVj//QP22Ni4Qt9DPfkWLc='
+        RekorId = 'wNI9atQGlz+VWfO6LRygH4QUfY/8W4RFwiT5i5WRgB0='
+        CtPoint = 'BIj0pRYtAphU3xIwlKhfR7ghHGFzSgGmGpSCZgWfMsnsz406ocaygaTJ2qHFbSyQSNXjN7l50M0BgCXSeILPRcs='
+        CtId = '3T0wasbHETJjGR4cmWc3AqJKXrjePK3/h4pygC8p7o4='
+    }
+}
+
+# Читаем только короткие DER-элементы из сертификатов и подписей данного профиля.
+function Read-NetFixDerElement {
+    param([byte[]]$Data, [int]$Offset, [int]$Tag)
+    if ($Offset -lt 0 -or $Offset + 2 -gt $Data.Length -or $Data[$Offset] -ne $Tag) { throw 'Некорректный элемент DER.' }
+    $start = $Offset + 2
+    $length = [int]$Data[($Offset+1)]
+    if ($length -ge 128) {
+        $size = $length -band 127
+        if ($size -notin 1,2 -or $start + $size -gt $Data.Length -or !$Data[$start]) { throw 'Недопустимая длина DER.' }
+        $length = [int]$Data[$start++]
+        if ($size -eq 2) { $length = $length * 256 + $Data[$start++] }
+        if ($length -lt 128) { throw 'Избыточное поле длины DER.' }
+    }
+    if ($start + $length -gt $Data.Length) { throw 'Оборванный элемент DER.' }
+    return @{ Start = $start; Length = $length; End = $start + $length }
+}
+
+function Assert-NetFixLogSignature {
+    param([byte[]]$Point, [byte[]]$Signature, [byte[]]$Data)
+    # Windows CNG принимает координаты P-256 в ECCPUBLICBLOB и подпись в формате IEEE P1363.
+    $seq = Read-NetFixDerElement $Signature 0 48
+    if ($seq.End -ne $Signature.Length -or $Point.Length -ne 65 -or $Point[0] -ne 4) { throw 'Недопустимый формат подписи P-256.' }
+    $fixed = [byte[]]::new(64)
+    $pos = $seq.Start
+    foreach ($end in 32,64) {
+        $item = Read-NetFixDerElement $Signature $pos 2
+        $pos = $item.End
+        if ($item.Length -lt 1 -or $item.Length -gt 33 -or $Signature[$item.Start] -ge 128) { throw 'Некорректное значение в подписи.' }
+        if ($Signature[$item.Start] -eq 0) {
+            if ($item.Length -lt 2 -or $Signature[($item.Start+1)] -lt 128) { throw 'Неоднозначная запись подписи.' }
+            $item.Start++
+            $item.Length--
+        }
+        if ($item.Length -gt 32) { throw 'Недопустимая длина компонента подписи.' }
+        [Array]::Copy($Signature,$item.Start,$fixed,($end-$item.Length),$item.Length)
+    }
+    if ($pos -ne $seq.End) { throw 'Лишние данные в подписи.' }
+    $blob = [byte[]](@(69,67,83,49,32,0,0,0) + $Point[1..64])
+    $key = [Security.Cryptography.CngKey]::Import($blob,[Security.Cryptography.CngKeyBlobFormat]::EccPublicBlob)
+    try {
+        $verifier = [Security.Cryptography.ECDsaCng]::new($key)
+        try {
+            $verifier.HashAlgorithm = [Security.Cryptography.CngAlgorithm]::Sha256
+            if (-not $verifier.VerifyData($Data,$fixed)) { throw 'Цифровая подпись недействительна.' }
+        } finally { $verifier.Dispose() }
+    } finally { $key.Dispose() }
+}
+
+function Assert-NetFixCertificateLog {
+    param($Leaf, $Trust)
+    # RFC 6962 §3.2. Один встроенный SCT, без дополнительных полей.
+    $sct = $Leaf.Extensions['1.3.6.1.4.1.11129.2.4.2'].RawData
+    if (!$sct -or $sct.Length -lt 61 -or $sct.Length -gt 125 -or $sct[0] -ne 4 -or $sct[1] -ne ($sct.Length-2) -or
+        $sct[2] -or $sct[3] -ne ($sct.Length-4) -or $sct[4] -or $sct[5] -ne ($sct.Length-6) -or $sct[6] -or
+        [Convert]::ToBase64String($sct,7,32) -cne $Trust.CtId -or $sct[47] -or $sct[48] -or $sct[49] -ne 4 -or
+        $sct[50] -ne 3 -or $sct[51] -or $sct[52] -ne ($sct.Length-53)) { throw 'Неизвестный формат отметки журнала сертификатов.' }
+
+    # Восстанавливаем TBSCertificate без последнего расширения SCT для проверки подписи CT.
+    $raw = $Leaf.RawData
+    $cert = Read-NetFixDerElement $raw 0 48
+    $tbs = Read-NetFixDerElement $raw $cert.Start 48
+    $p = $tbs.Start
+    foreach ($tag in 160,2,48,48,48,48,48) { $p = (Read-NetFixDerElement $raw $p $tag).End }
+    $ext = Read-NetFixDerElement $raw $p 163
+    $list = Read-NetFixDerElement $raw $ext.Start 48
+    $p = $list.Start
+    while ($p -lt $list.End) {
+        $last = $p
+        $p = (Read-NetFixDerElement $raw $p 48).End
+    }
+    $lastOid = (Read-NetFixDerElement $raw $last 48).Start
+    if ($p -ne $list.End -or $p -ne $ext.End -or $p -ne $tbs.End -or
+        [BitConverter]::ToString($raw,$lastOid,12) -cne '06-0A-2B-06-01-04-01-D6-79-02-04-02' -or
+        [Convert]::ToBase64String($raw,($p-$sct.Length),$sct.Length) -cne [Convert]::ToBase64String($sct)) {
+        throw 'Некорректное расположение отметки журнала сертификатов.'
+    }
+    foreach ($element in $tbs,$ext,$list) {
+        $n = $last - $element.Start
+        if ($n -lt 256 -or $raw[($element.Start-3)] -ne 130) { throw 'Неожиданная структура сертификата Fulcio.' }
+        $raw[($element.Start-2)] = $n -shr 8
+        $raw[($element.Start-1)] = $n -band 255
+    }
+    $len = $last - $cert.Start
+    $precert = [byte[]](@(0,0) + $sct[39..46] + @(0,1) + [Convert]::FromBase64String($Trust.IssuerKeyHash) +
+        @(0,($len -shr 8),($len -band 255)) + $raw[$cert.Start..($last-1)] + @(0,0))
+    Assert-NetFixLogSignature -Point ([Convert]::FromBase64String($Trust.CtPoint)) -Signature $sct[53..($sct.Length-1)] -Data $precert
+}
+
+function Assert-NetFixRekorProof {
+    param($Proof, [byte[]]$Body, [byte[]]$Point)
+    # Rekor разбит на деревья. Индекс внутри дерева отличается от общего logIndex в SET.
+    $index = [long]$Proof.logIndex
+    $last = [long]$Proof.treeSize - 1
+    if ($index -lt 0 -or $index -gt $last -or $Proof.hashes.Count -gt 63) { throw 'Неверный индекс в журнале Rekor.' }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $hash = $sha.ComputeHash([byte[]](@(0) + $Body))
+        foreach ($sibling in $Proof.hashes) {
+            $other = [Convert]::FromBase64String($sibling)
+            if ($other.Length -ne 32 -or $last -eq 0) { throw 'Некорректная ветвь журнала Rekor.' }
+            if (($index -band 1) -or $index -eq $last) {
+                $hash = $sha.ComputeHash([byte[]](@(1) + $other + $hash))
+                while ($index -gt 0 -and -not ($index -band 1)) {
+                    $index = $index -shr 1
+                    $last = $last -shr 1
+                }
+            } else {
+                $hash = $sha.ComputeHash([byte[]](@(1) + $hash + $other))
+            }
+            $index = $index -shr 1
+            $last = $last -shr 1
+        }
+    } finally { $sha.Dispose() }
+    if ($last -ne 0 -or [Convert]::ToBase64String($hash) -cne $Proof.rootHash) { throw 'Запись не подтверждена журналом Rekor.' }
+    $lines = $Proof.checkpoint.envelope.Split([char]10)
+    if ($lines.Count -ne 6 -or $lines[0] -cnotmatch '^rekor\.sigstore\.dev - [0-9]+\z' -or
+        $lines[1] -cne [string]([long]$Proof.treeSize) -or $lines[2] -cne $Proof.rootHash -or $lines[3] -or $lines[5] -or
+        $lines[4] -cnotmatch '^\u2014 rekor\.sigstore\.dev ([A-Za-z0-9+/=]+)\z') { throw 'Некорректная контрольная точка Rekor.' }
+    $signed = [Text.Encoding]::UTF8.GetBytes(($lines[0..3] -join [char]10))
+    $sig = [Convert]::FromBase64String($Matches[1])
+    if ($sig.Length -lt 12 -or [BitConverter]::ToString($sig,0,4) -cne 'C0-D2-3D-6A') { throw 'Неизвестный ключ журнала.' }
+    Assert-NetFixLogSignature -Point $Point -Signature $sig[4..($sig.Length-1)] -Data $signed
+}
+
+function Get-NetFixSigningTime {
+    param($Entry, $Trust, $Envelope, [string]$Certificate)
+    if ($Entry.logId.keyId -cne $Trust.RekorId -or $Entry.kindVersion.kind -cne 'dsse' -or
+        $Entry.kindVersion.version -cne '0.0.1' -or $Entry.integratedTime -cnotmatch '^[1-9][0-9]{0,11}\z' -or
+        $Entry.logIndex -cnotmatch '^(0|[1-9][0-9]{0,17})\z') { throw 'Неизвестный журнал или формат подписи.' }
+    $body = [Convert]::FromBase64String($Entry.canonicalizedBody)
+    $logId = [BitConverter]::ToString([Convert]::FromBase64String($Trust.RekorId)).Replace('-','').ToLowerInvariant()
+    # Каноническое представление Signed Entry Timestamp, поля в лексикографическом порядке.
+    $setText = '{"body":"' + [Convert]::ToBase64String($body) + '","integratedTime":' + [long]$Entry.integratedTime +
+        ',"logID":"' + $logId + '","logIndex":' + [long]$Entry.logIndex + '}'
+    $point = [Convert]::FromBase64String($Trust.RekorPoint)
+    $sig = [Convert]::FromBase64String($Entry.inclusionPromise.signedEntryTimestamp)
+    Assert-NetFixLogSignature -Point $point -Signature $sig -Data ([Text.Encoding]::UTF8.GetBytes($setText))
+    Assert-NetFixRekorProof -Proof $Entry.inclusionProof -Body $body -Point $point
+    $record = [Text.UTF8Encoding]::new($false,$true).GetString($body) | ConvertFrom-Json -ErrorAction Stop
+    $spec = $record.spec
+    $payload = [Convert]::FromBase64String($Envelope.payload)
+    if ($record.kind -cne 'dsse' -or $record.apiVersion -cne '0.0.1' -or $spec.signatures.Count -ne 1 -or
+        $spec.signatures[0].signature -cne $Envelope.signatures[0].sig -or $spec.payloadHash.algorithm -cne 'sha256' -or
+        $spec.payloadHash.value -cne (Get-NetFixBytesHash $payload)) { throw 'Содержимое записи Rekor не соответствует подписи.' }
+    $pem = [Text.Encoding]::ASCII.GetString([Convert]::FromBase64String($spec.signatures[0].verifier))
+    if ($pem -cnotmatch '\A-----BEGIN CERTIFICATE-----\r?\n([A-Za-z0-9+/=\r\n]+)\r?\n-----END CERTIFICATE-----\s*\z' -or
+        ($Matches[1] -replace '\s','') -cne $Certificate) { throw 'В журнале Rekor указан другой сертификат.' }
+    $time = [DateTimeOffset]::FromUnixTimeSeconds([long]$Entry.integratedTime)
+    if ($time.UtcDateTime -gt [DateTime]::UtcNow.AddMinutes(5) -or $time.Year -lt 2022) { throw 'Проверьте системное время. Дата подписи недопустима.' }
+    return $time
+}
+
+function Assert-NetFixSigningCertificate {
+    param($Leaf, $Trust, [DateTimeOffset]$Time, [string]$Repo, [string]$Tag, [string]$Commit)
+    # Не добавляем корни в Windows. Единственная допустимая цепочка заканчивается
+    # ровно на двух сертификатах Fulcio, поставляемых с текущей версией NetFix.
+    if ($Leaf.Extensions['1.3.6.1.5.5.7.1.1'] -or $Leaf.HasPrivateKey -or
+        $Leaf.PublicKey.Oid.Value -cne '1.2.840.10045.2.1' -or
+        [BitConverter]::ToString($Leaf.PublicKey.EncodedParameters.RawData) -cne '06-08-2A-86-48-CE-3D-03-01-07') {
+        throw 'Сертификат подписанта не соответствует профилю выпуска.'
+    }
+    $issuer = [Security.Cryptography.X509Certificates.X509Certificate2]::new([Convert]::FromBase64String($Trust.FulcioIssuer))
+    $root = [Security.Cryptography.X509Certificates.X509Certificate2]::new([Convert]::FromBase64String($Trust.FulcioRoot))
+    $chain = [Security.Cryptography.X509Certificates.X509Chain]::new()
+    try {
+        $policy = $chain.ChainPolicy
+        [void]$policy.ExtraStore.Add($issuer)
+        [void]$policy.ExtraStore.Add($root)
+        [void]$policy.ApplicationPolicy.Add([Security.Cryptography.Oid]::new('1.3.6.1.5.5.7.3.3'))
+        $policy.RevocationMode = 'NoCheck'
+        $policy.VerificationTime = $Time.LocalDateTime
+        $valid = $chain.Build($Leaf)
+        $path = $chain.ChainElements
+        $status = @($chain.ChainStatus)
+        if ((-not $valid -and ($status.Count -ne 1 -or $status[0].Status -ne 'UntrustedRoot')) -or
+            $path.Count -ne 3 -or [Convert]::ToBase64String($path[1].Certificate.RawData) -cne $Trust.FulcioIssuer -or
+            [Convert]::ToBase64String($path[2].Certificate.RawData) -cne $Trust.FulcioRoot) {
+            throw 'Цепочка сертификатов Fulcio не подтверждена на момент подписания.'
+        }
+    } finally { $chain.Dispose(); $issuer.Dispose(); $root.Dispose() }
+    Assert-NetFixCertificateLog -Leaf $Leaf -Trust $Trust
+
+    $source = "https://github.com/$Repo"
+    $workflow = "$source/.github/workflows/release.yml@refs/tags/$Tag"
+    $san = $Leaf.Extensions['2.5.29.17'].RawData
+    $names = Read-NetFixDerElement $san 0 48
+    $uri = Read-NetFixDerElement $san $names.Start 134
+    if ($names.End -ne $san.Length -or $uri.End -ne $names.End -or
+        [Text.Encoding]::ASCII.GetString($san,$uri.Start,$uri.Length) -cne $workflow) {
+        throw 'Подпись создана другим процессом выпуска.'
+    }
+    # Расширения Fulcio из проверенного сертификата, не из метаданных репозитория.
+    $expect = @{
+        '8' = 'https://token.actions.githubusercontent.com'; '9' = $workflow; '10' = $Commit
+        '11' = 'github-hosted'; '12' = $source; '13' = $Commit; '14' = "refs/tags/$Tag"
+        '18' = $workflow; '19' = $Commit; '20' = 'push'
+    }
+    if ($Repo -ieq 'Patobann/NetFix-FriendPack') { $expect['15'] = '1510563876'; $expect['17'] = '121635628' }
+    foreach ($id in $expect.Keys) {
+        $value = $Leaf.Extensions["1.3.6.1.4.1.57264.1.$id"].RawData
+        $text = Read-NetFixDerElement $value 0 12
+        if ($text.End -ne $value.Length -or [Text.UTF8Encoding]::new($false,$true).GetString($value,$text.Start,$text.Length) -cne $expect[$id]) {
+            throw "Источник подписи не соответствует выпуску $Repo $Tag (поле $id)."
+        }
+    }
+}
+
+function Assert-NetFixReleaseSignature {
+    param($Bundle, [string]$Repo, [string]$Tag, [string]$Commit, [string]$SumsSHA)
+    $trust = Get-NetFixSigningTrust
+    $proof = $Bundle.verificationMaterial
+    $envData = $Bundle.dsseEnvelope
+    if ($Commit -cnotmatch '^[a-f0-9]{40}\z' -or $SumsSHA -cnotmatch '^[a-f0-9]{64}\z' -or
+        $Tag -cnotmatch '^v[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}\z' -or
+        $Bundle.mediaType -cne 'application/vnd.dev.sigstore.bundle.v0.3+json' -or
+        $envData.payloadType -cne 'application/vnd.in-toto+json' -or $envData.signatures.Count -ne 1 -or $proof.tlogEntries.Count -ne 1) {
+        throw 'Неизвестный формат подписи выпуска.'
+    }
+    $cert64 = $proof.certificate.rawBytes
+    $time = Get-NetFixSigningTime -Entry $proof.tlogEntries[0] -Trust $trust -Envelope $envData -Certificate $cert64
+    $der = [Convert]::FromBase64String($cert64)
+    if ($der.Length -gt 8192 -or [Security.Cryptography.X509Certificates.X509Certificate2]::GetCertContentType($der) -ne 'Cert') {
+        throw 'Недопустимый формат сертификата выпуска.'
+    }
+    $leaf = [Security.Cryptography.X509Certificates.X509Certificate2]::new($der)
+    try {
+        if ([Convert]::ToBase64String($leaf.RawData) -cne $cert64) { throw 'Неоднозначный формат сертификата.' }
+        Assert-NetFixSigningCertificate -Leaf $leaf -Trust $trust -Time $time -Repo $Repo -Tag $Tag -Commit $Commit
+        $payload = [Convert]::FromBase64String($envData.payload)
+        $signature = [Convert]::FromBase64String($envData.signatures[0].sig)
+        # DSSE Pre-Authentication Encoding. Подписываются исходные байты, не повторно сериализованный JSON.
+        $prefix = [Text.Encoding]::ASCII.GetBytes("DSSEv1 28 application/vnd.in-toto+json $($payload.Length) ")
+        Assert-NetFixLogSignature -Point $leaf.PublicKey.EncodedKeyValue.RawData -Signature $signature -Data ($prefix + $payload)
+    } finally { $leaf.Dispose() }
+
+    $statement = [Text.UTF8Encoding]::new($false,$true).GetString($payload) | ConvertFrom-Json -ErrorAction Stop
+    $manifest = @($statement.subject | Where-Object { $_.name -ceq 'SHA256SUMS.txt' })
+    if ($statement._type -cne 'https://in-toto.io/Statement/v1' -or
+        $statement.predicateType -cne 'https://slsa.dev/provenance/v1' -or
+        $manifest.Count -ne 1 -or $manifest[0].digest.sha256 -cne $SumsSHA) {
+        throw 'Подпись не относится к контрольным суммам этого пакета.'
+    }
+}
+
+function ConvertFrom-NetFixAttestationBlock {
+    param([byte[]]$Data, $CancellationToken = $null)
+    # Отдельный файл GitHub *.json.sn содержит один блок Snappy без framing.
+    # https://github.com/google/snappy/blob/main/format_description.txt
+    $invalid = 'Неверный формат или размер сжатой подписи GitHub.'
+    if (-not $Data -or $Data.Length -gt 256KB) { throw $invalid }
+    $size = 0
+    $pos = 0
+    do {
+        if ($pos -ge 3 -or $pos -ge $Data.Length) { throw $invalid }
+        $b = [int]$Data[$pos]
+        $size = $size -bor (($b -band 127) -shl (7 * $pos))
+        $pos++
+    } while ($b -band 128)
+    if ($size -le 0 -or $size -gt 256KB) { throw $invalid }
+
+    $buffer = [byte[]]::new($size)
+    $written = 0
+    $steps = 0
+    while ($pos -lt $Data.Length) {
+        if (($steps++ -band 255) -eq 0) { Test-UpdaterCancelled $CancellationToken }
+        $tag = [int]$Data[$pos++]
+        $kind = $tag -band 3
+        $count = ($tag -shr 2) + 1
+        if ($kind -eq 0) {
+            if ($count -gt 60) {
+                $width = $count - 60
+                if ($pos + $width -gt $Data.Length) { throw $invalid }
+                $count = 1L
+                for ($i = 0; $i -lt $width; $i++) {
+                    $count += [long]$Data[$pos++] -shl (8 * $i)
+                }
+            }
+            if ($count -gt $size - $written -or $count -gt $Data.Length - $pos) { throw $invalid }
+            [Buffer]::BlockCopy($Data, $pos, $buffer, $written, $count)
+            $pos += $count
+            $written += $count
+            continue
+        }
+
+        $width = 1 -shl ($kind - 1)
+        if ($pos + $width -gt $Data.Length) { throw $invalid }
+        if ($kind -eq 1) {
+            $count = 4 + (($tag -shr 2) -band 7)
+            $offset = (($tag -band 224) -shl 3) + $Data[$pos]
+        } elseif ($kind -eq 2) {
+            $offset = [BitConverter]::ToUInt16($Data, $pos)
+        } else {
+            $offset = [BitConverter]::ToUInt32($Data, $pos)
+        }
+        $pos += $width
+        if ($offset -eq 0 -or $offset -gt $written -or $count -gt $size - $written) { throw $invalid }
+        # Когда длина больше смещения, часть копии становится источником следующего участка.
+        while ($count -gt 0) {
+            $part = [Math]::Min([int]$offset, [int]$count)
+            [Buffer]::BlockCopy($buffer, ($written - $offset), $buffer, $written, $part)
+            $written += $part
+            $count -= $part
+        }
+    }
+    if ($written -ne $size) { throw $invalid }
+    return [Text.UTF8Encoding]::new($false,$true).GetString($buffer)
+}
+
+function Assert-NetFixUpdateOrigin {
+    param($Context, $Info, $CancellationToken = $null)
+    $repo = $Info.Repo
+    $tag = $Info.Tag
+    $sha = $Info.SumsSHA
+    $ep = Get-UpdaterEndpointConfig $Context
+    $base = "$($ep.GitHubApiBase)/repos/$repo"
+    $request = @{
+        Context = $Context; DirectOnly = $true; MaxRedirects = 0; ForNetFixUpdate = $true
+        MaxBytes = 262144; TimeoutSec = 12; CancellationToken = $CancellationToken
+    }
+    $source = Invoke-GitHubDownload @request -Url "$base/commits/$tag" -Accept 'application/vnd.github.sha'
+    if ($source.StatusCode -ne 200 -or $source.Text.Trim() -cnotmatch '^[a-f0-9]{40}\z') {
+        throw "Не удалось подтвердить коммит $tag (HTTP $($source.StatusCode))."
+    }
+    $commit = $source.Text.Trim()
+    $response = Invoke-GitHubDownload @request -Url "$base/attestations/sha256:$($sha)?per_page=5" -Accept 'application/vnd.github+json'
+    if ($response.StatusCode -ne 200) { throw "GitHub не вернул подпись выпуска (HTTP $($response.StatusCode))." }
+    try { $data = $response.Text | ConvertFrom-Json -ErrorAction Stop }
+    catch { throw 'Список подписей GitHub повреждён.' }
+    $failure = 'В GitHub нет подписи контрольных сумм.'
+    foreach ($record in @($data.attestations | Select-Object -First 5)) {
+        Test-UpdaterCancelled $CancellationToken
+        try {
+            $bundle = Get-UpdaterContextProperty $record 'bundle'
+            if (-not $bundle) {
+                # Новый API отдаёт временную ссылку. Не передаём её параметры в журналы.
+                $id = [string]$record.repository_id
+                if ($id -cnotmatch '^[1-9][0-9]{0,18}\z') { throw 'Не указан идентификатор репозитория.' }
+                try {
+                    $download = Invoke-GitHubDownload @request -Url $record.bundle_url -AttestationRepositoryId $id
+                    if ($download.StatusCode -ne 200) { throw 'Ошибка загрузки.' }
+                    $bundle = $download.Text | ConvertFrom-Json -ErrorAction Stop
+                } catch {
+                    Test-UpdaterCancelled $CancellationToken
+                    throw 'Не удалось прочитать подпись с сервера GitHub. Повторите проверку позже.'
+                }
+            }
+            Assert-NetFixReleaseSignature -Bundle $bundle -Repo $repo -Tag $tag -Commit $commit -SumsSHA $sha
+            return
+        } catch {
+            Test-UpdaterCancelled $CancellationToken
+            $failure = $_.Exception.Message
+        }
+    }
+    throw "Не удалось подтвердить подпись NetFix $tag. $failure"
 }
 
 function Get-GitHubTagSums {
@@ -1229,7 +1648,7 @@ function Get-UpdaterWritableStagingRoot {
                 finally { if ([IO.File]::Exists($probeFile)) { [IO.File]::Delete($probeFile) } }
                 return $installDir
             }
-        } catch {}
+        } catch { Write-Verbose 'Нет доступа к каталогу установки. Проверяем локальную папку пользователя.' }
     }
 
     $localApp = [string]$env:LOCALAPPDATA
@@ -1429,7 +1848,8 @@ function Get-NetFixUpdatePreview {
     $action = if ($Install) {
         'Скачать и проверить обновление? Перед перезапуском службы потребуется подтверждение профиля.'
     } else { 'Скачать и проверить архив без установки службы?' }
-    return "NetFix $CurrentVersion → $($Info.Version) • GitHub $Repo`n`nПримечания автора`n«$notes»`n`n$action"
+    $from = if ($CurrentVersion -eq [version]'0.0.0') { 'версия неизвестна' } else { [string]$CurrentVersion }
+    return "NetFix $from → $($Info.Version) • GitHub $Repo`n`nПримечания автора`n«$notes»`n`n$action"
 }
 
 function Invoke-NoVpnNetFixUpdate {
@@ -1463,16 +1883,22 @@ function Invoke-NoVpnNetFixUpdate {
         }
     }
 
+    $st = Get-UpdaterContextProperty $ctx 'State'
+    if ($null -eq $st -and $ctx.PSObject.Properties['InstallDir'] -and $ctx.InstallDir) {
+        $st = Read-UpdaterState $ctx
+    }
     $currentVer = Get-UpdaterCurrentVersion $ctx
     Invoke-UpdaterProgress -OnProgress $OnProgress -Stage 'Check' -Message "Проверка обновлений в $Repo..." -Percent 10
     $info = Get-NetFixUpdateInfo -Context $ctx -Repo $Repo -CurrentVersion $currentVer -DirectOnly:$true -CancellationToken $CancellationToken
 
+    $message = Get-NetFixUpdateMessage -Context $ctx -Info $info
     if ($info.UpToDate -and -not $Force) {
-        Write-UpdaterSay -Text "Установлена актуальная версия $currentVer (последний релиз: $($info.Version))." -Kind 'OK' -Context $ctx
+        Write-UpdaterSay -Text $message -Kind 'OK' -Context $ctx
         return [pscustomobject]@{
             Ok             = $true
             UpToDate       = $true
             Mode           = 'UpToDate'
+            Message        = $message
             Repo           = $Repo
             Tag            = $info.Tag
             Version        = $info.Version
@@ -1494,6 +1920,7 @@ function Invoke-NoVpnNetFixUpdate {
             Ok             = $true
             UpToDate       = $false
             Mode           = 'CheckOnly'
+            Message        = $message
             Repo           = $Repo
             Tag            = $info.Tag
             Version        = $info.Version
@@ -1505,8 +1932,6 @@ function Invoke-NoVpnNetFixUpdate {
     }
 
     $isSandbox = [bool](Get-UpdaterContextProperty $ctx 'IsSandbox' $false)
-    $st = Get-UpdaterContextProperty $ctx 'State' $null
-    if ($null -eq $st) { $st = Read-UpdaterState $ctx }
     $hasActive = ($null -ne $st -and $st.Phase -eq 'Active')
     $prompter = Get-UpdaterContextProperty $ctx 'InteractivePrompter' $null
 
@@ -1523,6 +1948,13 @@ function Invoke-NoVpnNetFixUpdate {
 
     Test-UpdaterCancelled $CancellationToken
     $installDir = [string](Get-UpdaterContextProperty $ctx 'InstallDir' '')
+    Invoke-UpdaterProgress -OnProgress $OnProgress -Stage 'Signature' -Message 'Проверка подписи выпуска…' -Percent 20
+    try { Assert-NetFixUpdateOrigin -Context $ctx -Info $info -CancellationToken $CancellationToken }
+    catch {
+        Test-UpdaterCancelled $CancellationToken
+        throw "Обновление остановлено до загрузки архива. $($_.Exception.Message)"
+    }
+    Test-UpdaterCancelled $CancellationToken
     $stagingRoot = Get-UpdaterWritableStagingRoot $ctx
     $updRoot = Join-Path $stagingRoot 'updates'
     Assert-UpdaterPlainPath $updRoot
@@ -1578,10 +2010,14 @@ function Invoke-NoVpnNetFixUpdate {
             }
         }
 
+        # Выпуск на GitHub может быть старее открытой папки, хотя службе нужно обновление.
+        # Не поручаем более старому установщику перезаписывать эту папку.
+        $baseSync = if ($info.Version -ge (Get-UpdaterPackageVersion $ctx)) {
+            [string](Get-UpdaterContextProperty $ctx 'BaseDir' '')
+        } else { '' }
         if ($isSandbox) {
             Invoke-UpdaterProgress -OnProgress $OnProgress -Stage 'Apply' -Message 'Применение обновления в изолированном контуре...' -Percent 85
-            $baseDir = [string](Get-UpdaterContextProperty $ctx 'BaseDir' '')
-            $applied = Apply-StagedNetFixUpdate -Context $ctx -PackRoot $packRoot -SyncBase $baseDir
+            $applied = Apply-StagedNetFixUpdate -Context $ctx -PackRoot $packRoot -SyncBase $baseSync
             Clear-NetFixUpdateStaging -Context $ctx -StageDir $stageDir -ZipPath $zipPath
             Invoke-UpdaterProgress -OnProgress $OnProgress -Stage 'Done' -Message "Обновление до $($info.Version) завершено." -Percent 100
             return [pscustomobject]@{
@@ -1599,7 +2035,6 @@ function Invoke-NoVpnNetFixUpdate {
             }
         }
 
-        $baseSync = [string](Get-UpdaterContextProperty $ctx 'BaseDir' '')
         $execObj = [pscustomobject]@{
             Script   = (Join-Path $packRoot 'scripts\NetFix.ps1')
             PackRoot = $packRoot
@@ -2033,7 +2468,7 @@ function Import-ZapretCandidate {
             try {
                 $fvi = [Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path $binDir 'winws2.exe'))
                 if ($fvi -and $fvi.FileVersion) { $engineVersion = [string]$fvi.FileVersion }
-            } catch {}
+            } catch { Write-Verbose 'Не удалось прочитать номер версии движка.' }
         }
 
         return [pscustomobject]@{

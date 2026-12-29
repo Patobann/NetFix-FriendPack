@@ -1092,6 +1092,13 @@ function Start-MockGitHubServerSuite {
         )
     } | ConvertTo-Json -Depth 6)
 
+    # Только тестовый сервер. У вымышленного содержимого нет подписи настоящего издателя.
+    $mockHash = Get-NetFixBytesHash $sumsBytes
+    $apiRoutes["GET /repos/$Repo/commits/$Tag"] = @{ StatusCode = 200; BodyText = ('b' * 40) }
+    $apiRoutes["GET /repos/$Repo/attestations/sha256:$($mockHash)?per_page=5"] = @{
+        StatusCode = 200; ContentType = 'application/json'
+        BodyText = (@{ attestations = @(@{ bundle = @{ fixtureHash = $mockHash } }) } | ConvertTo-Json -Depth 6)
+    }
     $apiRoutes["GET /repos/$Repo/releases/latest"] = @{ StatusCode = 200; ContentType = 'application/json'; BodyText = $latestPayload }
     $apiRoutes["GET /repos/$Repo/releases/tags/$Tag"] = @{ StatusCode = 200; ContentType = 'application/json'; BodyText = $latestPayload }
     $apiRoutes["GET /repos/$Repo/contents/SHA256SUMS.txt?ref=$Tag"] = @{

@@ -7,6 +7,8 @@ param(
     [switch]$Offline,
     [switch]$GuiPrompt,
     [string]$SyncBase = '',
+    [string]$InstallStamp = '',
+    [string]$InstallProfile = '',
     [string]$ExpectedRunId = ''
 )
 $ErrorActionPreference = 'Stop'
@@ -15,9 +17,9 @@ try {
     $utf8Console = [Text.UTF8Encoding]::new($false)
     [Console]::OutputEncoding = $utf8Console
     [Console]::InputEncoding = $utf8Console
-} catch {}
+} catch { Write-Verbose 'Кодировка консоли недоступна.' }
 
-$script:AppVersion='2.2.1'
+$script:AppVersion='2.2.2'
 $script:Base = Split-Path -Parent $PSScriptRoot
 $script:Self = $PSCommandPath
 $script:Root = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'NetFix FriendPack 2'
@@ -109,6 +111,13 @@ try {
     }
     $script:GuiModulePath = Join-Path $PSScriptRoot 'NetFix.Gui.ps1'
     if ($Action -eq 'Gui' -and [IO.File]::Exists($script:GuiModulePath)) { . $script:GuiModulePath }
+    if ($InstallStamp -or $InstallProfile -or ($GuiPrompt -and $Action -eq 'Install')) {
+        if ($Action -ne 'Install' -or -not $GuiPrompt -or $InstallStamp -cnotmatch '^(new|[a-f0-9]{64})\z' -or
+            ($InstallProfile -and ($InstallProfile -cnotmatch '^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\z' -or
+            -not $script:Files.Contains("profiles\$InstallProfile.conf")))) {
+            throw 'Неверные параметры установки из окна NetFix.'
+        }
+    }
     if ($ExpectedRunId -and ($Action -ne 'ApplyUpdate' -or $ExpectedRunId -cnotmatch '^[a-f0-9]{32}\z')) {
         throw 'Неверный идентификатор установки для обновления.'
     }
@@ -125,11 +134,11 @@ try {
     $script:NetFixContext.SyncBase = $SyncBase
     [void](Set-NetFixContext $script:NetFixContext)
     $script:NetFixContext.Offline = [bool]$Offline
-    if ($GuiPrompt -and $Action -eq 'ApplyUpdate') { $script:NetFixContext.InteractivePrompter = New-NetFixDialogPrompter }
+    if ($GuiPrompt -and $Action -in @('ApplyUpdate','Install')) { $script:NetFixContext.InteractivePrompter = New-NetFixDialogPrompter }
 } catch {
     if ($MyInvocation.InvocationName -eq '.') { throw }
     Write-Host "[ОШИБКА] Не удалось загрузить NetFix. $($_.Exception.Message)" -ForegroundColor Red
-    if ($Interactive -or $ElevatedWindow) { try { [void](Read-Host 'Enter для закрытия') } catch {} }
+    if ($Interactive -or $ElevatedWindow) { try { [void](Read-Host 'Enter для закрытия') } catch { Write-Verbose 'Ввод с консоли недоступен.' } }
     exit 2
 }
 
@@ -138,7 +147,7 @@ function Invoke-NetFixConsoleUpdate {
     if ($Context.Offline) { throw 'Обновление в автономном режиме (-Offline) невозможно.' }
     $result = Invoke-NoVpnNetFixUpdate -Context $Context -CheckOnly:$CheckOnly -StageOnly:$StageOnly
     switch ($result.Mode) {
-        'CheckOnly' { Say "Доступно обновление до $($result.Version). Для установки запустите UPDATE.bat." INFO $Context }
+        'CheckOnly' { Say "$($result.Message) Для обновления через интернет запустите UPDATE.bat." INFO $Context }
         'Cancelled' { $Context.UpdateCancelled = $true }
         'NoRepo'    { throw $result.Message }
         default     { if (-not $result.Ok) { throw 'Проверка обновлений не удалась.' } }
@@ -337,7 +346,7 @@ function Invoke-NetFixEntry {
     if ($Action -eq 'Check') {
         [void](Read-State -Context $ctx)
         if (-not $ctx.State -or $ctx.State.Phase -eq 'Restored') {
-            Say 'Активная установка 2.1 не найдена. Это не результат проверки сайтов.' WARN $ctx
+            Say 'Активная установка NetFix не найдена. Это не результат проверки сайтов.' WARN $ctx
         } elseif ($ctx.State.Phase -eq 'Active') {
             Assert-ScriptMatchesInstalledVersion -ActionLabel 'CHECK.bat' -Context $ctx
             Test-Engine -Context $ctx
@@ -385,6 +394,7 @@ function Invoke-NetFixEntry {
         Assert-PlainPath $ctx.BaseDir
     }
     $needsElevation = -not (Test-NetFixIsElevated)
+    if ($needsElevation -and $InstallStamp) { throw 'Установка требует подтверждения Windows. Изменения не начаты.' }
     if ($needsElevation -and $Action -in @('Update','Undo','Options')) {
         [void](Read-State -Context $ctx)
         if (-not $ctx.State -or $ctx.State.Phase -eq 'Restored') {
@@ -415,6 +425,10 @@ function Invoke-NetFixEntry {
     }
     $gate = Enter-NetFixConfiguration -Context $ctx
     try {
+        if ($InstallStamp -and ((Get-NetFixInstallStamp -Context $ctx) -cne $InstallStamp -or
+            ($ctx.State -and $ctx.State.Phase -notin @('Active','Restored')))) {
+            throw 'Состояние изменилось во время запроса прав. Проверьте статус службы и повторите действие.'
+        }
         if ($Action -in @('Options', 'Update') -and $ctx.State -and $ctx.State.Phase -in @('Prepared', 'Installing', 'TrialInstall', 'CommittingInstall', 'Restoring')) {
             Restore-NetFix -Context $ctx
             Say 'Незавершённая первая проба отменена.' WARN $ctx
@@ -429,7 +443,7 @@ function Invoke-NetFixEntry {
             return 0
         }
         switch ($Action) {
-            'Install' { Install-NetFix -Context $ctx }
+            'Install' { Install-NetFix -Context $ctx -TargetProfile $InstallProfile }
             'Options' { Show-Options -Context $ctx }
             'Undo' { Restore-NetFix -Context $ctx }
             'Update' { Invoke-NetFixConsoleUpdate -Context $ctx }
@@ -440,7 +454,7 @@ function Invoke-NetFixEntry {
                 Apply-NetFixUpdate -Context $ctx
             }
         }
-        if (-not $Offline -and -not $ctx.PendingUpdateExec -and $Action -in @('Install', 'Options') -and $ctx.State -and $ctx.State.Phase -eq 'Active' -and ($ctx.State.PSObject.Properties.Name -contains 'AutoStage') -and $ctx.State.AutoStage) {
+        if (-not $InstallStamp -and -not $Offline -and -not $ctx.PendingUpdateExec -and $Action -in @('Install', 'Options') -and $ctx.State -and $ctx.State.Phase -eq 'Active' -and ($ctx.State.PSObject.Properties.Name -contains 'AutoStage') -and $ctx.State.AutoStage) {
             $today = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd')
             $stageDay = if ($ctx.State.PSObject.Properties.Name -contains 'StageDay') { [string]$ctx.State.StageDay } else { '' }
             if ($stageDay -ne $today) {
@@ -471,6 +485,10 @@ if ($MyInvocation.InvocationName -ne '.') {
         exit [int]$rc
     } catch {
         Say $_.Exception.Message FAIL $script:NetFixContext
+        if ($GuiPrompt -and $Action -eq 'Install') {
+            [void][Windows.MessageBox]::Show($_.Exception.Message, 'Установка NetFix', 'OK', 'Error')
+            exit 5
+        }
         if ($ElevatedWindow -or ($Interactive -and -not $script:DelegatedToElevated)) { [void](Read-Host 'Enter для закрытия') }
         exit 1
     }

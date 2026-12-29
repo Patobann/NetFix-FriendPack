@@ -45,18 +45,15 @@ function Write-DiagLog {
                 Say $Text $Kind
             }
             return
-        } catch {}
+        } catch { Write-Verbose 'Обычная запись диагностики недоступна. Пробуем журнал напрямую.' }
     }
     $logFile = Get-DiagProp $Context 'LogFile' ''
     if ($logFile) {
         try {
             $line = ((Get-Date -Format s) + " [$Kind] $Text" + [Environment]::NewLine)
-            if (-not [IO.File]::Exists($logFile) -or (Get-Item -LiteralPath $logFile).Length -eq 0) {
-                [IO.File]::WriteAllText($logFile, $line, [Text.UTF8Encoding]::new($true))
-            } else {
-                [IO.File]::AppendAllText($logFile, $line, [Text.UTF8Encoding]::new($false))
-            }
-        } catch {}
+            # AppendAllText ставит BOM только в начале и не обнуляет уже начатый журнал.
+            [IO.File]::AppendAllText($logFile, $line, [Text.UTF8Encoding]::new($true))
+        } catch { Write-Verbose 'Не удалось добавить запись в журнал диагностики.' }
     }
 }
 
@@ -341,12 +338,12 @@ function Read-NetFixProbeBody {
             try {
                 $completed = $readTask.Wait($remaining, $activeToken)
             } catch [OperationCanceledException] {
-                try { $Stream.Dispose() } catch {}
+                try { $Stream.Dispose() } catch { Write-Verbose 'Не удалось закрыть поток ответа.' }
                 throw
             }
             if (-not $completed) {
-                try { $Stream.Dispose() } catch {}
-                try { $null = $readTask.Wait(200) } catch {}
+                try { $Stream.Dispose() } catch { Write-Verbose 'Не удалось закрыть поток ответа.' }
+                try { $null = $readTask.Wait(200) } catch { Write-Verbose 'Чтение прервано после закрытия потока.' }
                 return [pscustomobject]@{
                     Ok        = $false
                     Code      = $Code
@@ -477,7 +474,7 @@ function Invoke-DirectWebProbe {
 
     try {
         $tls = [Net.SecurityProtocolType]::Tls12
-        try { $tls = $tls -bor [Net.SecurityProtocolType]::Tls13 } catch {}
+        if ([Enum]::IsDefined([Net.SecurityProtocolType], 'Tls13')) { $tls = $tls -bor [Net.SecurityProtocolType]::Tls13 }
         [Net.ServicePointManager]::SecurityProtocol = $tls
 
         if ($Accept) {
@@ -826,7 +823,7 @@ function Test-DnsPlainUdp {
             ErrorKind  = 'NetworkError'
         }
     } finally {
-        if ($udp) { try { $udp.Close() } catch {} }
+        if ($udp) { try { $udp.Close() } catch { Write-Verbose 'Не удалось закрыть сокет проверки UDP.' } }
     }
 }
 
@@ -1118,28 +1115,33 @@ function Test-SteamWorkshopDiagnostics {
     }
 }
 
-function Get-DiagRunDir {
+function Get-DiagState {
     param($Context)
+    $stateObj = Get-DiagProp $Context 'State' $null
+    if ($null -ne $stateObj) { return $stateObj }
+    $instDir = Get-DiagProp $Context 'InstallDir' ''
+    if (-not $instDir) { return $null }
+    $path = Join-Path $instDir 'state.json'
+    if (-not [IO.File]::Exists($path)) { return $null }
+    try {
+        if (Get-Command Assert-PlainPath -ErrorAction SilentlyContinue) { Assert-PlainPath $path }
+        if ((Get-Item -LiteralPath $path -ErrorAction Stop).Length -gt 2MB) { throw 'Превышен размер файла состояния.' }
+        return ([IO.File]::ReadAllText($path, [Text.UTF8Encoding]::new($false,$true)) | ConvertFrom-Json -ErrorAction Stop)
+    } catch {
+        Write-Verbose 'Не удалось прочитать состояние NetFix для диагностики.'
+        return $null
+    }
+}
+
+function Get-DiagRunDir {
+    param($Context, $StateObj = (Get-DiagState $Context))
     $rd = Get-DiagProp $Context 'RunDir' ''
     if ($rd) { return [string]$rd }
-    $stateObj = Get-DiagProp $Context 'State' $null
-    $engRoot = Get-DiagProp $Context 'EngineRoot' ''
-    if ($stateObj -and $engRoot) {
-        $id = [string](Get-DiagProp $stateObj 'Id' '')
-        if ($id -cmatch '^[a-f0-9]{32}$') {
-            return (Join-Path (Join-Path $engRoot 'runs') $id)
-        }
-    }
-    $instDir = Get-DiagProp $Context 'InstallDir' ''
-    if ($instDir -and [IO.File]::Exists((Join-Path $instDir 'state.json'))) {
-        try {
-            $st = [IO.File]::ReadAllText((Join-Path $instDir 'state.json'), [Text.UTF8Encoding]::new($false)) | ConvertFrom-Json
-            $id = [string](Get-DiagProp $st 'Id' '')
-            $er = if ($engRoot) { $engRoot } else { $instDir }
-            if ($id -cmatch '^[a-f0-9]{32}$') {
-                return (Join-Path (Join-Path $er 'runs') $id)
-            }
-        } catch {}
+    $id = [string](Get-DiagProp $StateObj 'Id' '')
+    if ($id -cmatch '^[a-f0-9]{32}\z') {
+        $base = Get-DiagProp $Context 'EngineRoot' ''
+        if (-not $base) { $base = Get-DiagProp $Context 'InstallDir' '' }
+        if ($base) { return (Join-Path (Join-Path $base 'runs') $id) }
     }
     $runVar = Get-Variable -Name 'RunDir' -Scope Script -ErrorAction SilentlyContinue
     if ($runVar -and $runVar.Value) { return [string]$runVar.Value }
@@ -1162,18 +1164,11 @@ function Get-DiagDiscordStateInfo {
             if ($tpl -and (Get-DiagProp $tpl 'Label' '')) {
                 $activeTemplate = [string]$tpl.Label
             }
-        } catch {}
+        } catch { Write-Verbose 'Шаблон Discord не определён. Проверяем локальные файлы.' }
     }
 
-    $runDir = Get-DiagRunDir $Context
-    $stateObj = Get-DiagProp $Context 'State' $null
-    if ($null -eq $stateObj) {
-        $instDir = Get-DiagProp $Context 'InstallDir' ''
-        if ($instDir -and [IO.File]::Exists((Join-Path $instDir 'state.json'))) {
-            try { $stateObj = [IO.File]::ReadAllText((Join-Path $instDir 'state.json'), [Text.UTF8Encoding]::new($false)) | ConvertFrom-Json } catch {}
-        }
-    }
-
+    $stateObj = Get-DiagState $Context
+    $runDir = Get-DiagRunDir $Context $stateObj
     if ($activeTemplate -eq 'не определён' -and $runDir) {
         $blobPath = Join-Path $runDir 'bin\ACTIVE_DISCORD_UDP.bin'
         if ([IO.File]::Exists($blobPath)) {
@@ -1184,7 +1179,7 @@ function Get-DiagDiscordStateInfo {
     $profileName = [string](Get-DiagProp $stateObj 'Profile' '')
     if ($profileName -and $runDir) {
         $confPath = Join-Path $runDir 'active.conf'
-        if (-not [IO.File]::Exists($confPath)) {
+        if (-not [IO.File]::Exists($confPath) -and $profileName -cmatch '^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\z') {
             $confPath = Join-Path $runDir ("profiles\$profileName.conf")
         }
         if ([IO.File]::Exists($confPath)) {
@@ -1193,7 +1188,7 @@ function Get-DiagDiscordStateInfo {
                 if ($confText -match '--name="Discord Voice"') {
                     $hasDiscordVoice = $true
                 }
-            } catch {}
+            } catch { Write-Verbose 'Файл профиля недоступен для диагностики Discord.' }
         }
     }
 
@@ -1373,24 +1368,29 @@ function Test-DiscordUdpDiagnostics {
             ErrorKind              = 'NetworkError'
         }
     } finally {
-        if ($udp) { try { $udp.Close() } catch {} }
+        if ($udp) { try { $udp.Close() } catch { Write-Verbose 'Не удалось закрыть сокет проверки UDP.' } }
     }
 }
 
 function Get-NetFixProxyBanner {
-    param($Context)
+    param($Context, $ProxyInfo = $null)
+    $unknown = 'Не удалось прочитать системные настройки прокси. NetFix проверяет сайты напрямую.'
     $pp = Get-DiagProp $Context 'ProxyProvider' $null
-    if ($null -ne $pp) {
+    if ($null -ne $pp -or $PSBoundParameters.ContainsKey('ProxyInfo')) {
         try {
-            $info = $pp.GetActiveProxy()
+            $info = if ($PSBoundParameters.ContainsKey('ProxyInfo')) { $ProxyInfo } else { $pp.GetActiveProxy() }
+            if ($null -eq $info -or (Get-DiagProp $info 'Unavailable' $false)) { return $unknown }
             $enabled = [bool](Get-DiagProp $info 'ProxyEnable' $false)
             $srv = Format-NetFixProxyAddress (Get-DiagProp $info 'ProxyServer' '')
-            if ($enabled) { return "В Windows включён прокси ($srv). NetFix проверяет сайты без него." }
+            if ($enabled) {
+                if ($srv) { return "В Windows включён прокси ($srv). NetFix проверяет сайты без него." }
+                return 'В Windows включён прокси. NetFix проверяет сайты без него.'
+            }
             foreach ($key in @('EnvHttpsProxy','EnvHttpProxy')) {
                 $addr = Format-NetFixProxyAddress (Get-DiagProp $info $key '')
                 if ($addr) { return "В настройках окружения указан прокси ($addr). NetFix проверяет сайты без него." }
             }
-        } catch {}
+        } catch { return $unknown }
     }
     return 'NetFix проверяет сайты напрямую, без прокси.'
 }

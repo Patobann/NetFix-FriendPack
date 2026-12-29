@@ -151,8 +151,39 @@ jobs:
           if-no-files-found: error
           path: dist/
 
-  publish:
+  verify-client:
     needs: [build, sign]
+    runs-on: windows-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout the updater for this tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the signed release
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.sign.outputs.artifact_id }}
+          merge-multiple: true
+          path: dist
+
+      - name: Verify the new signature with the Windows updater
+        shell: powershell
+        env:
+          PACKAGE: NetFix-FriendPack-${{ needs.build.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . .\scripts\NetFix.Core.ps1
+          . .\scripts\NetFix.Updater.ps1
+          $bundle = Get-Content -LiteralPath "dist\$env:PACKAGE.sigstore.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+          $sums = Get-FileSha256 -Path 'SHA256SUMS.txt'
+          Assert-NetFixReleaseSignature -Bundle $bundle -Repo $env:GITHUB_REPOSITORY -Tag $env:GITHUB_REF_NAME -Commit $env:GITHUB_SHA -SumsSHA $sums
+
+  publish:
+    needs: [build, sign, verify-client]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.event.created
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -193,7 +224,7 @@ jobs:
             printf '## [Скачать %s.zip](%s/releases/download/%s/%s.zip)\n\n' "$PACKAGE" "$url" "$tag" "$PACKAGE"
             printf 'Windows 10 и 11 x64. Скачайте только ZIP по ссылке выше.\n\n'
             printf '1. Распакуйте архив целиком и запустите `START.bat`.\n'
-            printf '2. Нажмите **Установить / Обновить службу**. Если окно откроется заново после запроса Windows, нажмите кнопку ещё раз.\n'
+            printf '2. Нажмите **Установить / Обновить службу**. Если Windows запросит права администратора, подтвердите запрос. Установка продолжится автоматически.\n'
             printf '3. Проверьте нужный сайт или приложение. Нажмите **Да**, чтобы сохранить настройки, или **Нет**, чтобы отменить установку.\n\n'
             printf 'Если NetFix уже установлен, запустите `UPDATE.bat` из его папки. Перед подтверждением обновления проверьте, какой профиль предлагает программа.\n\n'
             printf '[Помощь с подключением и настройками](%s/blob/%s/PILOT-RU.md)\n\n' "$url" "$GITHUB_SHA"
