@@ -423,7 +423,7 @@ function Get-DiagPublicUri {
 function Get-DiagUriKey {
     param([uri]$Uri)
     # Адреса одного узла могут выглядеть одинаково после скрытия пути.
-    # В памяти сопоставляем запросы без фрагмента, в экспорт ключ не включаем.
+    # Сопоставляем запросы без фрагмента. Ключ входит в локальную историю, в экспорт не включаем.
     $request = $Uri.GetLeftPart([UriPartial]::Query)
     if ($request -ceq (Get-DiagPublicUri $Uri)) { return '' }
     $sha = [Security.Cryptography.SHA256]::Create()
@@ -1403,6 +1403,8 @@ function Invoke-NetFixQuickCheck {
     $message.Add($(switch ($status.InstallStatus) {
         'Running'          { "Служба работает ($($status.Profile))." }
         'Stopped'          { 'Служба остановлена. Если она нужна, нажмите «Запустить службу».' }
+        'Changing'         { 'Служба меняет состояние. Дождитесь окончания операции.' }
+        'Paused'           { 'Служба приостановлена. Проверьте её состояние в оснастке служб Windows.' }
         'NotInstalled'     { 'NetFix не установлен.' }
         'PendingOperation' { 'Сначала завершите пробу или выполните восстановление.' }
         default            { 'Не удалось подтвердить состояние службы. Проверьте журнал.' }
@@ -1627,9 +1629,10 @@ function Add-DiagSnapshot {
             $Context | Add-Member -NotePropertyName DiagnosticsHistory -NotePropertyValue $histList -Force
         } elseif ($histProp.Value -is [System.Collections.IList] -and -not $histProp.Value.IsFixedSize) {
             $null = $histProp.Value.Add($snapshot)
+            while ($histProp.Value.Count -gt 20) { $histProp.Value.RemoveAt(0) }
         } else {
             $arr = @($histProp.Value) + @($snapshot)
-            $Context.DiagnosticsHistory = $arr
+            $Context.DiagnosticsHistory = @($arr | Select-Object -Last 20)
         }
     }
 }

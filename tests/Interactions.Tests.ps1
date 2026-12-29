@@ -253,11 +253,11 @@ Describe 'Применение проверенного пакета' {
                     'if ($Action -ne "ApplyUpdate" -or -not $GuiPrompt -or $ExpectedRunId -ne "' + $ctx.State.Id + '") { exit 9 }' + "`r`n"
                 if ($case -eq 'falseSuccess') { $code += 'exit 0' } else { $code += 'exit 4' }
                 [IO.File]::WriteAllText($entry, $code, [Text.UTF8Encoding]::new($true))
-                $zip = Join-Path $root ('NetFix-FriendPack-2.1.7-' + [guid]::NewGuid().ToString('N') + '.zip')
+                $zip = Join-Path $root ('NetFix-FriendPack-2.3.0-' + [guid]::NewGuid().ToString('N') + '.zip')
                 [IO.File]::WriteAllBytes($zip, @())
                 $ctx.PendingUpdateExec = [pscustomobject]@{
                     Script=$entry; ScriptHash=Get-FileSha256 $entry; StageDir=$stageDir; ZipPath=$zip
-                    SyncBase=$ctx.BaseDir; ExpectedRunId=$ctx.State.Id; Version=[version]'2.1.7'
+                    SyncBase=$ctx.BaseDir; ExpectedRunId=$ctx.State.Id; Version=[version]'2.3.0'
                 }
                 if ($case -eq 'stale') { $ctx.PendingUpdateExec.ExpectedRunId = 'stale' }
                 if ($case -eq 'exit4') {

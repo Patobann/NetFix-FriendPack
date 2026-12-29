@@ -59,6 +59,7 @@ function Set-GuiBusyState {
     $mutatingNames = @(
         'RefreshStatusButton', 'InstallButton', 'StartServiceButton', 'StopServiceButton', 'RepairButton', 'UndoButton',
         'QuickCheckButton', 'RunBatchDiagButton', 'BackupButton', 'ImportSettingsButton',
+        'ListArchivesButton', 'ArchiveSelector', 'RemoveArchiveButton',
         'TrialSwitchButton', 'QuickSwitchButton', 'AutoHostlistToggleButton', 'ClearAutoHostlistButton',
         'MoveToExcludeButton', 'AddToGeneralButton', 'SaveUserListButton', 'ApplyDiscordTemplateButton',
         'CheckDohResolversButton', 'ApplyChromeDohButton', 'ApplyFirefoxDohButton',
@@ -84,13 +85,16 @@ function Set-GuiBusyState {
 
     $st = $Ctrl.LastStatus
     if ($st -and -not $lockMutations) {
-        $active = ($st.Phase -eq 'Active' -and -not $st.Error)
+        $active = ($st.Phase -eq 'Active' -and -not $st.Error -and $st.InstallStatus -notin @('Changing','Paused'))
         $running = $active -and $st.ServiceStatus -eq 'Running'
         $Ctrl.Controls['StartServiceButton'].IsEnabled = ($active -and $st.ServiceStatus -eq 'Stopped')
         $Ctrl.Controls['StopServiceButton'].IsEnabled = $running
         $Ctrl.Controls['BackupButton'].IsEnabled = $active
+        $Ctrl.Controls['ListArchivesButton'].IsEnabled = $active
+        $Ctrl.Controls['ArchiveSelector'].IsEnabled = $active
+        $Ctrl.Controls['RemoveArchiveButton'].IsEnabled = ($active -and $null -ne $Ctrl.Controls['ArchiveSelector'].SelectedItem)
         $Ctrl.Controls['ImportSettingsButton'].IsEnabled = $running
-        $Ctrl.Controls['UndoButton'].IsEnabled = $st.Phase -notin @('NotInstalled','Restored')
+        $Ctrl.Controls['UndoButton'].IsEnabled = ($st.Phase -notin @('NotInstalled','Restored') -and $st.InstallStatus -ne 'Changing')
         $Ctrl.Controls['RepairButton'].IsEnabled = $st.Phase -notin @('NotInstalled','Restored')
         foreach ($name in @('TrialSwitchButton','QuickSwitchButton','ApplyDiscordTemplateButton','AutoHostlistToggleButton')) {
             $Ctrl.Controls[$name].IsEnabled = $running
@@ -107,11 +111,14 @@ function Set-GuiBusyState {
         }
     }
 
-    foreach ($name in @('SnapshotASelector','SnapshotBSelector')) { $Ctrl.Controls[$name].IsEnabled = -not $Busy }
+    foreach ($name in @('SnapshotASelector','SnapshotBSelector','KeepHistoryCheckBox','ClearHistoryButton')) { $Ctrl.Controls[$name].IsEnabled = -not $Busy }
     Show-GuiSelectedComparison $Ctrl
 
+    $Ctrl.Controls['TrayButton'].IsEnabled = (-not $Busy -and -not $Ctrl.RecoveryToken)
+    $Ctrl.Controls['ModeButton'].IsEnabled = (-not $lockMutations -and -not $Ctrl.RecoveryToken)
+    if ($Ctrl.Simple -and ($Ctrl.RecoveryToken -or $pendingProfile -or $pendingZapret)) { Show-GuiLayout $Ctrl $false }
     $Ctrl.Controls['RecoverNowButton'].IsEnabled = (-not $Busy -and [bool]$Ctrl.RecoveryToken)
-    if ($Ctrl.RecoveryToken -or ($st -and $st.Error)) {
+    if ($Ctrl.RecoveryToken -or ($st -and ($st.Error -or $st.InstallStatus -in @('Changing','Paused')))) {
         $Ctrl.Controls['RepairButton'].IsEnabled = $false
         $Ctrl.Controls['InstallButton'].IsEnabled = $false
     }
@@ -127,11 +134,15 @@ function Set-GuiBusyState {
 
     $hdrCancel = $Ctrl.Controls['HeaderCancelButton']
     $diagCancel = $Ctrl.Controls['CancelDiagButton']
-    if ($null -ne $hdrCancel) { $hdrCancel.IsEnabled = ($Busy -and $AllowCancel) }
+    if ($null -ne $hdrCancel) {
+        $hdrCancel.Visibility = if ($Busy -and $AllowCancel) { 'Visible' } else { 'Collapsed' }
+        $hdrCancel.IsEnabled = ($Busy -and $AllowCancel)
+    }
     if ($null -ne $diagCancel) { $diagCancel.IsEnabled = ($Busy -and $AllowCancel) }
 
     $pb = $Ctrl.Controls['OperationProgressBar']
     if ($null -ne $pb) {
+        $pb.Visibility = if ($Busy) { 'Visible' } else { 'Hidden' }
         $pb.IsIndeterminate = $Busy
         if (-not $Busy) { $pb.Value = 0 }
     }
@@ -259,12 +270,12 @@ function Start-GuiBackgroundTask {
                         if ($taskName -eq 'Install') { Test-Extracted -Context $ctx; Assert-PlainPath $ctx.BaseDir }
                     }
                     $gate = Enter-NetFixConfiguration -Context $ctx
-                    if ($taskName -notin @('Install','Repair','Undo','ApplyNetFixUpdate','Backup')) {
+                    if ($taskName -notin @('Install','Repair','Undo','ApplyNetFixUpdate','Backup','ListArchives')) {
                         Assert-ScriptMatchesInstalledVersion -ActionLabel 'GUI' -Context $ctx
                     }
                     $noInstall = (-not $ctx.State -or $ctx.State.Phase -eq 'Restored')
                     $stageOnly = $noInstall -and $taskName -in @('ApplyNetFixUpdate','ZapretDropIn')
-                    if (-not $stageOnly -and $taskName -ne 'Backup' -and -not $ctx.IsSandbox -and -not (Test-NetFixIsElevated)) {
+                    if (-not $stageOnly -and $taskName -notin @('Backup','ListArchives') -and -not $ctx.IsSandbox -and -not (Test-NetFixIsElevated)) {
                         throw 'Для этого действия запустите GUI от имени администратора.'
                     }
                     if ($ctx.State -and $ctx.State.Phase -notin @('Active','Restored') -and
@@ -356,15 +367,141 @@ function Stop-GuiActiveWorker {
     $Ctrl.ActiveWorker = $null
 }
 
+function Get-GuiUserFolder {
+    param($Context)
+    $base = if ($Context.IsSandbox) { $Context.InstallDir } else { [Environment]::GetFolderPath('LocalApplicationData') }
+    if (-not $base) { throw 'Папка текущего пользователя недоступна.' }
+    $dir = Join-Path $base 'NetFix FriendPack 2'
+    Assert-PlainPath $dir
+    return $dir
+}
+
+function ConvertTo-GuiHistoryItem {
+    param($Snapshot)
+    # Сохраняем поля для сопоставления. Адрес прокси, IP ответа и произвольные сообщения об ошибках не нужны.
+    $rows = @(foreach ($r in $Snapshot.Results) {
+        [pscustomobject]@{
+            Category=[string]$r.Category; Transport=[string](Get-GuiProp $r 'Transport' '')
+            Target=[string]$r.Target; Label=[string](Get-GuiProp $r 'Label' $r.Target)
+            Browser=[string](Get-GuiProp $r 'Browser' ''); Domain=[string](Get-GuiProp $r 'Domain' '')
+            RequestKey=[string](Get-GuiProp $r 'RequestKey' ''); Ok=[bool]$r.Ok
+            Status=if ($r.Ok) { 'OK' } else { 'FAIL' }
+            LatencyMs=Get-DiagLatency $r; BytesRead=[int](Get-GuiProp $r 'BytesRead' 0)
+        }
+    })
+    $passed = @($rows | Where-Object { $_.Ok }).Count
+    $times = @($rows | Where-Object { $_.Ok -and $null -ne $_.LatencyMs })
+    return [pscustomobject]@{
+        RunId=[string]$Snapshot.RunId; Profile=[string]$Snapshot.Profile
+        Timestamp=[string](Get-GuiProp $Snapshot 'Timestamp' '')
+        TimestampUtc=[string](Get-GuiProp $Snapshot 'TimestampUtc' '')
+        EngineVersion=[string](Get-GuiProp $Snapshot 'EngineVersion' '')
+        ProxyStatus='Сохранённый замер'; Results=$rows
+        Summary=[pscustomobject]@{PassedCount=$passed; TotalCount=$rows.Count; FailedCount=($rows.Count-$passed)
+            AvgLatencyMs=if ($times.Count) { [int][Math]::Round(($times | Measure-Object LatencyMs -Average).Average) } else { $null }}
+    }
+}
+
+function Read-GuiHistory {
+    param([string]$Path)
+    Assert-PlainPath $Path
+    if (-not [IO.File]::Exists($Path)) { return }
+    if ((Get-Item -LiteralPath $Path).Length -gt 2MB) { throw 'Слишком большой файл истории.' }
+    Add-Type -AssemblyName System.Security
+    $raw = [Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes($Path), $null, 'CurrentUser')
+    $doc = [Text.UTF8Encoding]::new($false,$true).GetString($raw) | ConvertFrom-Json -ErrorAction Stop
+    if ($doc.Format -cne 'NetFix-History-1' -or $doc.Id -cnotmatch '^[0-9a-f]{32}\z' -or
+        $doc.Items -isnot [array] -or $doc.Items.Count -gt 20) { throw 'Неизвестный формат истории.' }
+    $seen = @{}
+    foreach ($item in $doc.Items) {
+        if ($item.RunId -isnot [string] -or $item.RunId -cnotmatch '^[a-zA-Z0-9_-]{1,32}\z' -or $seen.ContainsKey($item.RunId) -or
+            $item.Results -isnot [array] -or $item.Results.Count -gt 128) { throw 'Повреждённый замер.' }
+        $seen[$item.RunId] = $true
+    }
+    $doc.Items = @($doc.Items | ForEach-Object { ConvertTo-GuiHistoryItem $_ })
+    return $doc
+}
+
+function Sync-GuiHistory {
+    param($Ctrl, [ValidateSet('Open','Enable','Save','Disable','Clear')][string]$Action)
+    $ctx = $Ctrl.Context
+    if ($Action -eq 'Save' -and -not $Ctrl.HistoryId) { return }
+    $gate = $null
+    $held = $false
+    try {
+        $path = Join-Path (Get-GuiUserFolder $ctx) 'history-v1.bin'
+        Assert-PlainPath $path
+        $key = Get-NetFixBytesHash ([Text.Encoding]::UTF8.GetBytes($path.ToLowerInvariant()))
+        $gate = [Threading.Mutex]::new($false, "Local\NetFixHistory_$key")
+        try { $held = $gate.WaitOne(250) } catch [Threading.AbandonedMutexException] { $held = $true }
+        if (-not $held) { throw 'История занята.' }
+        if ($Action -in @('Disable','Clear')) {
+            if ([IO.File]::Exists($path)) { [IO.File]::Delete($path) }
+            $Ctrl.HistoryId = ''
+            if ($Action -eq 'Clear') {
+                $ctx.DiagnosticsHistory.Clear()
+                $Ctrl.Controls['DiagnosticsResultsGrid'].ItemsSource = $null
+                $Ctrl.Controls['DiagnosticsSummaryText'].Text = 'История очищена.'
+                $Ctrl.Controls['ZapretComparisonGrid'].ItemsSource = $null
+                Refresh-GuiSnapshots $Ctrl
+            }
+            $Ctrl.Controls['HistoryStatusText'].Text = 'Только в этом окне'
+            return
+        }
+        $doc = Read-GuiHistory $path
+        if ($Action -eq 'Open') {
+            if ($doc) {
+                $Ctrl.HistoryId = $doc.Id
+                $present = @{}
+                foreach ($item in $ctx.DiagnosticsHistory) { $present[$item.RunId] = $true }
+                foreach ($item in $doc.Items) {
+                    if (-not $present.ContainsKey($item.RunId)) { Add-DiagSnapshot $ctx $item }
+                }
+                if ($doc.Items.Count) { Show-GuiDiagnosticSnapshot $Ctrl $doc.Items[-1] -FromHistory }
+            }
+        } else {
+            if ($Action -eq 'Save' -and (-not $doc -or $doc.Id -cne $Ctrl.HistoryId)) {
+                # Не воскрешаем удалённые в другом окне замеры.
+                $Ctrl.HistoryId = ''
+                $Ctrl.Controls['HistoryStatusText'].Text = 'Сохранение отключено в другом окне'
+                return
+            }
+            if (-not $doc) { $doc = [pscustomobject]@{ Format='NetFix-History-1'; Id=[guid]::NewGuid().ToString('N'); Items=@() } }
+            $known = @{}
+            foreach ($item in $doc.Items) { $known[$item.RunId] = $true }
+            foreach ($item in $ctx.DiagnosticsHistory) {
+                if ($known.ContainsKey($item.RunId)) { continue }
+                if ($item.Results.Count -gt 128) { throw 'Слишком много результатов в замере.' }
+                $doc.Items += (ConvertTo-GuiHistoryItem $item)
+            }
+            $doc.Items = @($doc.Items | Sort-Object TimestampUtc | Select-Object -Last 20)
+            $bytes = [Text.Encoding]::UTF8.GetBytes(($doc | ConvertTo-Json -Depth 7 -Compress))
+            if ($bytes.Length -gt 1MB) { throw 'История слишком велика.' }
+            Add-Type -AssemblyName System.Security
+            $protected = [Security.Cryptography.ProtectedData]::Protect($bytes, $null, 'CurrentUser')
+            Write-NetFixBytes $path $protected
+            $Ctrl.HistoryId = $doc.Id
+        }
+        $Ctrl.Controls['HistoryStatusText'].Text = if ($Ctrl.HistoryId) { 'Сохраняются последние 20' } else { 'Только в этом окне' }
+    } catch {
+        $Ctrl.Controls['HistoryStatusText'].Text = 'История недоступна. Подробности в журнале.'
+        Append-GuiLogLine $Ctrl '[WARN] Не удалось открыть, изменить или очистить локальную историю. Другие функции доступны. Проверьте права на папку или очистите повреждённую историю.'
+    } finally {
+        if ($held) { $gate.ReleaseMutex() }
+        if ($gate) { $gate.Dispose() }
+        $Ctrl.Controls['KeepHistoryCheckBox'].IsChecked = [bool]$Ctrl.HistoryId
+    }
+}
+
 function Show-GuiDiagnosticSnapshot {
-    param($Ctrl, $Snapshot)
+    param($Ctrl, $Snapshot, [switch]$FromHistory)
     if (-not $Snapshot) { return }
     $Ctrl.Controls['DiagnosticsResultsGrid'].ItemsSource = @(Get-GuiProp $Snapshot 'Results' @())
     $sum = Get-GuiProp $Snapshot 'Summary' $null
     if ($sum) {
         $Ctrl.Controls['DiagnosticsSummaryText'].Text = "Снимок [$($Snapshot.RunId)] ($($Snapshot.Profile)) • успешно $($sum.PassedCount) из $($sum.TotalCount) • ср. задержка $(Format-DiagTime $sum.AvgLatencyMs) • $($Snapshot.ProxyStatus)"
     }
-    Refresh-GuiSnapshots -Ctrl $Ctrl -Latest
+    if (-not $FromHistory) { Refresh-GuiSnapshots -Ctrl $Ctrl -Latest }
 }
 
 function Refresh-GuiSnapshots {
@@ -398,6 +535,7 @@ function Refresh-GuiSnapshots {
     }
 
     $arr = $items.ToArray()
+    if ($Latest) { Sync-GuiHistory $Ctrl 'Save' }
     # Смена ItemsSource поочерёдно сбрасывает оба SelectedItem.
     $Ctrl.RefreshingSnapshots = $true
     try {
@@ -558,12 +696,12 @@ function Refresh-GuiStatus {
     if ($null -ne $privTb) {
         if ($st.IsElevated) {
             $privTb.Text = 'Администратор'
-            if ($null -ne $privBorder) { $privBorder.Background = '#DCFCE7'; $privBorder.BorderBrush = '#86EFAC' }
-            $privTb.Foreground = '#166534'
+            if ($null -ne $privBorder) { $privBorder.SetResourceReference([Windows.Controls.Border]::BackgroundProperty, 'GoodTintBrush'); $privBorder.SetResourceReference([Windows.Controls.Border]::BorderBrushProperty, 'GoodLineBrush') }
+            $privTb.SetResourceReference([Windows.Controls.TextBlock]::ForegroundProperty, 'GoodBrush')
         } else {
-            $privTb.Text = 'Обычный режим'
-            if ($null -ne $privBorder) { $privBorder.Background = '#FEF3C7'; $privBorder.BorderBrush = '#FCD34D' }
-            $privTb.Foreground = '#92400E'
+            $privTb.Text = 'Пользователь'
+            if ($null -ne $privBorder) { $privBorder.SetResourceReference([Windows.Controls.Border]::BackgroundProperty, 'CautionTintBrush'); $privBorder.SetResourceReference([Windows.Controls.Border]::BorderBrushProperty, 'CautionLineBrush') }
+            $privTb.SetResourceReference([Windows.Controls.TextBlock]::ForegroundProperty, 'CautionBrush')
         }
     }
     if ($null -ne $elevBtn) {
@@ -592,8 +730,19 @@ function Refresh-GuiStatus {
         'Stopped'          { 'Служба остановлена' }
         'NotInstalled'     { 'Не установлен' }
         'PendingOperation' { if ($Ctrl.PendingTrialProfile -or $Ctrl.PendingZapretTrial) { "Проба $($ctx.State.Pending)" } else { "Незавершённая операция ($($st.Phase))" } }
+        'Changing'         { "Служба меняет состояние ($($st.ServiceStatus))" }
+        'Paused'           { 'Служба приостановлена' }
         'Incomplete'       { if ($st.ServiceStatus -eq 'Unknown') { 'Состояние службы недоступно' } else { 'Установка требует проверки' } }
         default            { "Требует внимания ($($st.InstallStatus))" }
+    }
+    $Ctrl.Controls['SimpleTitle'].Text = $statusTextRu
+    $Ctrl.Controls['SimpleAdvice'].Text = switch ($st.InstallStatus) {
+        'Running'      { "Активный профиль — $($st.Profile). Откройте нужный сайт или приложение. Если связи нет, запустите быструю проверку и сравните результаты на вкладке диагностики." }
+        'Changing'     { 'Дождитесь окончания операции. Статус обновится автоматически.' }
+        'Paused'       { 'Служба приостановлена. Проверьте её состояние в оснастке служб Windows.' }
+        'Stopped'      { 'Нажмите «Запустить службу», затем проверьте связь в приложении. Если служба снова остановится, откройте журнал.' }
+        'NotInstalled' { 'Для первого запуска нажмите «Установить / Обновить службу». Windows запросит права администратора. Быстрая проверка доступна и до установки.' }
+        default        { 'Обновите статус и проверьте журнал. Откройте «Все функции», чтобы увидеть подробности и варианты восстановления.' }
     }
     $statusBadge = $Ctrl.Controls['StatusBadgeText']
     $statusBorder = $Ctrl.Controls['StatusBadgeBorder']
@@ -602,10 +751,10 @@ function Refresh-GuiStatus {
         $statusBadge.Text = "$statusTextRu$profInfo"
         if ($null -ne $statusBorder) {
             switch ($st.InstallStatus) {
-                'Running' { $statusBorder.Background = '#DCFCE7'; $statusBorder.BorderBrush = '#86EFAC'; $statusBadge.Foreground = '#166534' }
-                'Stopped' { $statusBorder.Background = '#FEF3C7'; $statusBorder.BorderBrush = '#FCD34D'; $statusBadge.Foreground = '#92400E' }
-                'NotInstalled' { $statusBorder.Background = '#E2E8F0'; $statusBorder.BorderBrush = '#CBD5E1'; $statusBadge.Foreground = '#334155' }
-                default { $statusBorder.Background = '#FEE2E2'; $statusBorder.BorderBrush = '#FCA5A5'; $statusBadge.Foreground = '#991B1B' }
+                'Running' { $statusBorder.SetResourceReference([Windows.Controls.Border]::BackgroundProperty, 'GoodTintBrush'); $statusBorder.SetResourceReference([Windows.Controls.Border]::BorderBrushProperty, 'GoodLineBrush'); $statusBadge.SetResourceReference([Windows.Controls.TextBlock]::ForegroundProperty, 'GoodBrush') }
+                'Stopped' { $statusBorder.SetResourceReference([Windows.Controls.Border]::BackgroundProperty, 'CautionTintBrush'); $statusBorder.SetResourceReference([Windows.Controls.Border]::BorderBrushProperty, 'CautionLineBrush'); $statusBadge.SetResourceReference([Windows.Controls.TextBlock]::ForegroundProperty, 'CautionBrush') }
+                'NotInstalled' { $statusBorder.SetResourceReference([Windows.Controls.Border]::BackgroundProperty, 'RuleBrush'); $statusBorder.SetResourceReference([Windows.Controls.Border]::BorderBrushProperty, 'StrokeBrush'); $statusBadge.SetResourceReference([Windows.Controls.TextBlock]::ForegroundProperty, 'QuietBrush') }
+                default { $statusBorder.SetResourceReference([Windows.Controls.Border]::BackgroundProperty, 'FaultTintBrush'); $statusBorder.SetResourceReference([Windows.Controls.Border]::BorderBrushProperty, 'FaultLineBrush'); $statusBadge.SetResourceReference([Windows.Controls.TextBlock]::ForegroundProperty, 'FaultBrush') }
             }
         }
     }
@@ -625,10 +774,12 @@ function Refresh-GuiStatus {
     if ($null -ne $ovAhl) {
         $ovAhl.Text = if ($st.AutoHostlist) { "ВКЛ (доменов: $($st.AutoHostlistCount))" } else { "ВЫКЛ (доменов: $($st.AutoHostlistCount))" }
     }
-    $ovDisc = $Ctrl.Controls['OverviewDiscordText']
-    if ($null -ne $ovDisc) {
-        $ovDisc.Text = if ($st.DiscordUdpLabel) { $st.DiscordUdpLabel } else { 'Не определён' }
+    $templateInUse = $null
+    if ($st.Phase -eq 'Active' -and -not $st.Error) {
+        try { $templateInUse = Test-NetFixDiscordTemplateInUse $ctx } catch { $templateInUse = $null }
     }
+    $savedTemplate = if ($st.DiscordUdpLabel) { $st.DiscordUdpLabel } else { 'Не определён' }
+    $Ctrl.Controls['OverviewDiscordText'].Text = if ($templateInUse -eq $false) { "Не используется в профиле $($st.Profile)" } else { $savedTemplate }
     $ovDoh = $Ctrl.Controls['OverviewDohText']
     $polText = 'Не настроен'
     if (@($st.Policies).Count -gt 0) {
@@ -660,14 +811,14 @@ function Refresh-GuiStatus {
     if ($null -ne $tcpWarn) {
         if ($tcpTsOn) {
             $tcpWarn.Text = 'RFC 1323 TCP Timestamps включены (поддерживаются профили с tcp_ts, например Hybrid).'
-            $tcpWarn.Foreground = '#166534'
+            $tcpWarn.SetResourceReference([Windows.Controls.TextBlock]::ForegroundProperty, 'GoodBrush')
         } else {
-            $tcpWarn.Text = 'Внимание: TCP Timestamps (RFC 1323) отключены или не подтверждены — профили с пометкой [tcp_ts] могут не работать; рекомендуются ALT2, General, ALT4, ALT6, ALT7, ALT8, ALT14.'
-            $tcpWarn.Foreground = '#92400E'
+            $tcpWarn.Text = 'TCP Timestamps не подтверждены. Профили [tcp_ts] могут не работать. Попробуйте ALT2 или General.'
+            $tcpWarn.SetResourceReference([Windows.Controls.TextBlock]::ForegroundProperty, 'CautionBrush')
         }
     }
 
-    # Populate ProfilesListBox (all 25 Flowseal profiles)
+    # Профили текущего движка могут отличаться от комплекта в архиве.
     $profListBox = $Ctrl.Controls['ProfilesListBox']
     if ($null -ne $profListBox) {
         $prevSelName = if ($profListBox.SelectedItem) { [string](Get-GuiProp $profListBox.SelectedItem 'Name' '') } else { '' }
@@ -696,13 +847,17 @@ function Refresh-GuiStatus {
             })
         }
         $profArr = $profItems.ToArray()
+        $Ctrl.Controls['ProfilesTitle'].Text = "Профили ($($profArr.Count))"
         $profListBox.ItemsSource = $profArr
         $targetSel = if ($prevSelName) { $prevSelName } elseif ($st.Profile) { $st.Profile } else { 'VPN-Safe' }
         $selIdx = 0
         for ($i = 0; $i -lt $profArr.Count; $i++) {
             if ($targetSel -and $profArr[$i].Name -eq $targetSel) { $selIdx = $i; break }
         }
-        if ($profArr.Count -gt 0) { $profListBox.SelectedIndex = $selIdx }
+        if ($profArr.Count -gt 0) {
+            $profListBox.SelectedIndex = $selIdx
+            $profListBox.ScrollIntoView($profListBox.SelectedItem)
+        }
     }
 
     # Autohostlist view
@@ -740,8 +895,17 @@ function Refresh-GuiStatus {
         if ($templates.Count -gt 0) { $discCombo.SelectedIndex = $selIdx }
     }
     if ($null -ne $discActiveTb) {
-        $discActiveTb.Text = "Активный шаблон: $(if ($st.DiscordUdpLabel) { $st.DiscordUdpLabel } else { 'не распознан' })"
-        if ($st.Profile -in @('VPN-Safe','EXP')) { $discActiveTb.Text = 'Этот профиль не использует шаблон Discord.' }
+        $button = $Ctrl.Controls['ApplyDiscordTemplateButton']
+        if ($templateInUse) {
+            $discActiveTb.Text = "Текущий шаблон — $savedTemplate. Смена шаблона перезапускает службу."
+            $button.Content = 'Применить с перезапуском'
+        } elseif ($templateInUse -eq $false) {
+            $discActiveTb.Text = "Сохранённый шаблон — $savedTemplate. Профиль $($st.Profile) его не использует."
+            $button.Content = 'Сохранить для других профилей'
+        } else {
+            $discActiveTb.Text = 'Шаблон можно проверить после запуска службы.'
+            $button.Content = 'Применить шаблон Discord UDP'
+        }
     }
 
     Refresh-GuiUserListEditor -Ctrl $Ctrl
@@ -788,6 +952,171 @@ function Invoke-GuiActionRepair {
     }
 }
 
+function Show-GuiLayout {
+    param($Ctrl, [bool]$Simple)
+    if ($Ctrl.RecoveryToken -or $Ctrl.PendingTrialProfile -or $Ctrl.PendingZapretTrial) { $Simple = $false }
+    $tabs = $Ctrl.Controls['MainTabs']
+    if ($Simple -and $tabs.SelectedIndex -in @(2,3,4)) { $tabs.SelectedIndex = 0 }
+    $visibility = if ($Simple) { 'Collapsed' } else { 'Visible' }
+    foreach ($idx in @(2,3,4)) { $tabs.Items[$idx].Visibility = $visibility }
+    foreach ($name in @('TechnicalPanel','BackupPanel','ArchivePanel','RepairButton','UndoButton','AdvancedProbePanel','AdvancedProbeNote')) {
+        $Ctrl.Controls[$name].Visibility = $visibility
+    }
+    $Ctrl.Controls['SimpleHint'].Visibility = if ($Simple) { 'Visible' } else { 'Collapsed' }
+    $Ctrl.Controls['ModeButton'].Content = if ($Simple) { 'Все функции' } else { 'Простой режим' }
+    $Ctrl.Simple = $Simple
+}
+
+function Save-GuiPreference {
+    param($Ctrl)
+    try {
+        $path = Join-Path (Get-GuiUserFolder $Ctrl.Context) 'view.json'
+        $json = @{ Dark=$Ctrl.Dark; Simple=$Ctrl.Simple } | ConvertTo-Json -Compress
+        Write-NetFixBytes $path ([Text.Encoding]::UTF8.GetBytes($json))
+    } catch { Append-GuiLogLine $Ctrl '[WARN] Не удалось сохранить тему и режим окна. Выбор действует до закрытия.' }
+}
+
+function Initialize-GuiPreference {
+    param($Ctrl)
+    $dark = $false
+    $simple = $false
+    try {
+        $path = Join-Path (Get-GuiUserFolder $Ctrl.Context) 'view.json'
+        Assert-PlainPath $path
+        if ([IO.File]::Exists($path) -and (Get-Item -LiteralPath $path).Length -lt 1KB) {
+            $prefs = [IO.File]::ReadAllText($path) | ConvertFrom-Json -ErrorAction Stop
+            if ($prefs.Dark -is [bool] -and $prefs.Simple -is [bool]) {
+                $dark = $prefs.Dark
+                $simple = $prefs.Simple
+            }
+        }
+    } catch { Append-GuiLogLine $Ctrl '[WARN] Не удалось прочитать параметры окна. Выбран стандартный вид.' }
+    Show-GuiTheme $Ctrl $dark
+    Show-GuiLayout $Ctrl $simple
+}
+
+function Show-GuiFromTray {
+    param($Ctrl)
+    if ($Ctrl.Closed) { return }
+    $Ctrl.Window.Show()
+    $Ctrl.Window.WindowState = $Ctrl.WindowState
+    if (-not $Ctrl.Context.IsSandbox) { [void]$Ctrl.Window.Activate() }
+    if ($Ctrl.Tray) { $Ctrl.Tray.Visible = $false }
+}
+
+function Hide-GuiToTray {
+    param($Ctrl)
+    if ($Ctrl.IsBusy -or $Ctrl.RecoveryToken -or $Ctrl.Closed) { return }
+    try {
+        if (-not $Ctrl.Tray) {
+            $icon = [Windows.Forms.NotifyIcon]::new()
+            $Ctrl.Tray = $icon
+            $icon.Tag = $Ctrl
+            $icon.Icon = [Drawing.SystemIcons]::Application
+            $icon.Add_MouseClick({
+                param($trayIcon, $click)
+                if ($click.Button -eq 'Left') { Show-GuiFromTray $trayIcon.Tag }
+            })
+            $menu = [Windows.Forms.ContextMenuStrip]::new()
+            $icon.ContextMenuStrip = $menu
+            $open = $menu.Items.Add('Открыть NetFix')
+            $open.Tag = $Ctrl
+            $open.Add_Click({ Show-GuiFromTray $this.Tag })
+            $exitItem = $menu.Items.Add('Выйти из NetFix')
+            $exitItem.Tag = $Ctrl
+            $exitItem.Add_Click({ Show-GuiFromTray $this.Tag; $this.Tag.Window.Close() })
+        }
+        $Ctrl.WindowState = $Ctrl.Window.WindowState
+        $Ctrl.Tray.Text = ('NetFix • ' + $Ctrl.Controls['StatusBadgeText'].Text) -replace '^(.{60}).{4,}$', '$1…'
+        if (-not $Ctrl.Context.IsSandbox) { $Ctrl.Tray.Visible = $true }
+        $Ctrl.Window.Hide()
+    } catch {
+        if (-not $Ctrl.Window.IsVisible) { $Ctrl.Window.Show() }
+        $Ctrl.Controls['OperationStatusText'].Text = 'Не удалось свернуть окно в область уведомлений.'
+        Append-GuiLogLine $Ctrl "[WARN] $($_.Exception.Message)"
+    }
+}
+
+function Get-GuiServiceStamp {
+    param($Context)
+    # Не запускаем WMI, сетевые пробы или чтение всех профилей по таймеру.
+    if ($Context.IsSandbox) {
+        $svc = Read-Svc -Name $Context.ServiceName -Context $Context
+        $state = if ($svc) { $svc.Status } else { 'Absent' }
+    } else {
+        $svc = Get-Service -Name $Context.ServiceName -ErrorAction SilentlyContinue
+        try {
+            $state = if ($svc) { [string]$svc.Status }
+                elseif (Test-Path -LiteralPath ('HKLM:\SYSTEM\CurrentControlSet\Services\' + $Context.ServiceName)) { 'Unknown' }
+                else { 'Absent' }
+        } finally { if ($svc) { $svc.Dispose() } }
+    }
+    $modified = [IO.File]::GetLastWriteTimeUtc($Context.StatePath).Ticks
+    return "$state/$modified"
+}
+
+function Test-GuiLiveStatus {
+    param($Ctrl)
+    if ($Ctrl.IsBusy -or $Ctrl.Closed -or $Ctrl.CheckingStatus) { return }
+    $Ctrl.CheckingStatus = $true
+    try {
+        $stamp = Get-GuiServiceStamp $Ctrl.Context
+        if ($stamp -cne $Ctrl.ServiceStamp) {
+            $Ctrl.ServiceStamp = $stamp
+            Refresh-GuiStatus $Ctrl
+            if ($Ctrl.Tray -and $Ctrl.Tray.Visible) {
+                $Ctrl.Tray.Text = ('NetFix • ' + $Ctrl.Controls['StatusBadgeText'].Text) -replace '^(.{60}).{4,}$', '$1…'
+                if ($Ctrl.RecoveryToken) { Show-GuiFromTray $Ctrl }
+            }
+        }
+        $Ctrl.Controls['LiveText'].Text = if ($Ctrl.LastStatus.Error -or $stamp.StartsWith('Unknown/')) { 'Статус не подтверждён' }
+            else { 'Служба проверена в ' + (Get-Date -Format 'HH:mm:ss') }
+    } catch {
+        $Ctrl.ServiceStamp = ''
+        $Ctrl.Controls['LiveText'].Text = 'Статус не подтверждён'
+    } finally { $Ctrl.CheckingStatus = $false }
+}
+
+function Show-GuiTheme {
+    param($Ctrl, [bool]$Dark)
+    $palette = [ordered]@{
+        CanvasBrush = @('#F1F5FA','#101723')
+        CardBrush = @('#FFFFFF','#182333')
+        InkBrush = @('#13263B','#F2F6FB')
+        MutedBrush = @('#41566E','#C0D0E2')
+        SoftBrush = @('#52677B','#A9BDD2')
+        QuietBrush = @('#33475B','#D2DDEB')
+        RuleBrush = @('#DEE6EF','#2F4055')
+        StrokeBrush = @('#C5D2E0','#475D76')
+        InsetBrush = @('#F6F9FC','#1E2C40')
+        TrackBrush = @('#849AB0','#6C849E')
+        TintBrush = @('#E9F1FF','#142F50')
+        TintBorderBrush = @('#C5D8F3','#31567F')
+        LinkBrush = @('#174DB4','#99C8FF')
+        InfoBrush = @('#164683','#A4D1FF')
+        DeepInfoBrush = @('#183D73','#BDDEFF')
+        GoodTintBrush = @('#DCF6EB','#123F36')
+        GoodBrush = @('#075B43','#93F0CF')
+        GoodLineBrush = @('#8BDCC0','#236654')
+        GoodRowBrush = @('#E8F8F1','#163C34')
+        CautionTintBrush = @('#FFF0CC','#4A381B')
+        CautionBrush = @('#864400','#FFDA96')
+        CautionLineBrush = @('#F0C269','#795A2C')
+        WarningBrush = @('#974B06','#FFD18A')
+        FaultTintBrush = @('#FFE4E4','#512832')
+        FaultBrush = @('#9A2633','#FFB4BB')
+        FaultLineBrush = @('#F1A5AD','#884650')
+        FaultRowBrush = @('#FFF0F1','#49252D')
+    }
+    foreach ($key in $palette.Keys) {
+        $brush = [Windows.Media.SolidColorBrush]::new([Windows.Media.ColorConverter]::ConvertFromString($palette[$key][[int]$Dark]))
+        $brush.Freeze()
+        $Ctrl.Window.Resources[$key] = $brush
+    }
+    $Ctrl.Dark = $Dark
+    $Ctrl.Controls['ThemeButton'].Content = if ($Dark) { 'Светлая тема' } else { 'Тёмная тема' }
+}
+
 function New-NetFixGuiWindow {
     [CmdletBinding()]
     param([psobject]$Context = $null)
@@ -799,6 +1128,7 @@ function New-NetFixGuiWindow {
     Add-Type -AssemblyName PresentationCore
     Add-Type -AssemblyName WindowsBase
     Add-Type -AssemblyName System.Windows.Forms
+    Add-Type -AssemblyName System.Drawing
 
     $xaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
@@ -806,15 +1136,133 @@ function New-NetFixGuiWindow {
         Title="NetFix FriendPack — Панель управления, диагностики и обновлений"
         Width="1180" Height="780" MinWidth="1000" MinHeight="680"
         WindowStartupLocation="CenterScreen"
-        Background="#F1F5F9"
+        Background="{DynamicResource CanvasBrush}" Foreground="{DynamicResource InkBrush}"
         FontFamily="Segoe UI" FontSize="13"
         UseLayoutRounding="True" SnapsToDevicePixels="True"
         TextOptions.TextFormattingMode="Display">
     <Window.Resources>
+        <Style TargetType="CheckBox">
+            <Setter Property="Foreground" Value="{DynamicResource InkBrush}"/>
+        </Style>
+        <Style TargetType="TextBox">
+            <Setter Property="Foreground" Value="{DynamicResource InkBrush}"/>
+            <Setter Property="CaretBrush" Value="{DynamicResource InkBrush}"/>
+            <Setter Property="Background" Value="{DynamicResource CardBrush}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource StrokeBrush}"/>
+        </Style>
+        <Style TargetType="ComboBox">
+            <Setter Property="Foreground" Value="{DynamicResource InkBrush}"/>
+            <Setter Property="Background" Value="{DynamicResource InsetBrush}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource StrokeBrush}"/>
+            <Setter Property="MinHeight" Value="28"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ComboBox">
+                        <Grid>
+                            <Border x:Name="Frame" Background="{TemplateBinding Background}" CornerRadius="4" BorderThickness="1" BorderBrush="{TemplateBinding BorderBrush}">
+                                <DockPanel Margin="7,3">
+                                    <Path DockPanel.Dock="Right" Data="M 0,0 L 4,4 8,0" Stroke="{TemplateBinding Foreground}" StrokeThickness="1.5" VerticalAlignment="Center" Margin="6,0,2,0"/>
+                                    <ContentPresenter VerticalAlignment="Center" Content="{TemplateBinding SelectionBoxItem}" ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}" ContentTemplateSelector="{TemplateBinding ItemTemplateSelector}" ClipToBounds="True"/>
+                                </DockPanel>
+                            </Border>
+                            <ToggleButton Focusable="False" ClickMode="Press" IsChecked="{Binding IsDropDownOpen, RelativeSource={RelativeSource TemplatedParent}, Mode=TwoWay}">
+                                <ToggleButton.Template>
+                                    <ControlTemplate TargetType="ToggleButton"><Border Background="Transparent"/></ControlTemplate>
+                                </ToggleButton.Template>
+                            </ToggleButton>
+                            <Popup x:Name="PART_Popup" Placement="Bottom" IsOpen="{TemplateBinding IsDropDownOpen}" AllowsTransparency="True" Focusable="False">
+                                <Border Background="{DynamicResource CardBrush}" BorderBrush="{DynamicResource StrokeBrush}" BorderThickness="1" MinWidth="{TemplateBinding ActualWidth}" MaxHeight="{TemplateBinding MaxDropDownHeight}">
+                                    <ScrollViewer CanContentScroll="True" VerticalScrollBarVisibility="Auto"><ItemsPresenter KeyboardNavigation.DirectionalNavigation="Contained"/></ScrollViewer>
+                                </Border>
+                            </Popup>
+                        </Grid>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsKeyboardFocusWithin" Value="True"><Setter TargetName="Frame" Property="BorderBrush" Value="{DynamicResource LinkBrush}"/></Trigger>
+                            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Frame" Property="BorderBrush" Value="{DynamicResource LinkBrush}"/></Trigger>
+                            <Trigger Property="IsEnabled" Value="False"><Setter TargetName="Frame" Property="Opacity" Value="0.55"/></Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style TargetType="ComboBoxItem">
+            <Setter Property="Foreground" Value="{DynamicResource InkBrush}"/>
+            <Setter Property="Padding" Value="8,5"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ComboBoxItem">
+                        <Border x:Name="Row" Background="{DynamicResource CardBrush}" Padding="{TemplateBinding Padding}"><ContentPresenter/></Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsSelected" Value="True"><Setter TargetName="Row" Property="Background" Value="{DynamicResource TintBrush}"/></Trigger>
+                            <Trigger Property="IsHighlighted" Value="True">
+                                <Setter TargetName="Row" Property="Background" Value="#2158CB"/>
+                                <Setter Property="Foreground" Value="White"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style TargetType="ListBox">
+            <Setter Property="Foreground" Value="{DynamicResource InkBrush}"/>
+            <Setter Property="Background" Value="{DynamicResource CardBrush}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource StrokeBrush}"/>
+        </Style>
+        <Style TargetType="ListBoxItem">
+            <Setter Property="Foreground" Value="{DynamicResource InkBrush}"/>
+            <Setter Property="Padding" Value="7,4"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ListBoxItem">
+                        <Border x:Name="Row" Background="Transparent" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Row" Property="Background" Value="{DynamicResource TintBrush}"/>
+                            </Trigger>
+                            <Trigger Property="IsSelected" Value="True">
+                                <Setter TargetName="Row" Property="Background" Value="#2158CB"/>
+                                <Setter Property="Foreground" Value="White"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style TargetType="DataGridColumnHeader">
+            <Setter Property="Background" Value="{DynamicResource InsetBrush}"/>
+            <Setter Property="Foreground" Value="{DynamicResource MutedBrush}"/>
+            <Setter Property="Padding" Value="6,5"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+        </Style>
+        <Style TargetType="TabItem">
+            <Setter Property="Foreground" Value="{DynamicResource InkBrush}"/>
+            <Setter Property="Background" Value="{DynamicResource InsetBrush}"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="TabItem">
+                        <Border x:Name="Tab" CornerRadius="5" Margin="2,2,2,6" Padding="12,8" Background="{TemplateBinding Background}">
+                            <TextBlock x:Name="Caption" Text="{TemplateBinding Header}" Foreground="{DynamicResource QuietBrush}" HorizontalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Tab" Property="Background" Value="{DynamicResource TintBrush}"/>
+                            </Trigger>
+                            <Trigger Property="IsSelected" Value="True">
+                                <Setter TargetName="Tab" Property="Background" Value="#2158CB"/>
+                                <Setter TargetName="Caption" Property="Foreground" Value="White"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
         <Style TargetType="Button" x:Key="ModernButton">
-            <Setter Property="Background" Value="#FFFFFF"/>
-            <Setter Property="Foreground" Value="#0F172A"/>
-            <Setter Property="BorderBrush" Value="#CBD5E1"/>
+            <Setter Property="Background" Value="{DynamicResource CardBrush}"/>
+            <Setter Property="Foreground" Value="{DynamicResource InkBrush}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource StrokeBrush}"/>
             <Setter Property="BorderThickness" Value="1"/>
             <Setter Property="Padding" Value="12,6"/>
             <Setter Property="Cursor" Value="Hand"/>
@@ -828,11 +1276,14 @@ function New-NetFixGuiWindow {
                         </Border>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="Bd" Property="Background" Value="#F8FAFC"/>
-                                <Setter TargetName="Bd" Property="BorderBrush" Value="#94A3B8"/>
+                                <Setter TargetName="Bd" Property="Opacity" Value="0.88"/>
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="#4779CA"/>
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="#4779CA"/>
                             </Trigger>
                             <Trigger Property="IsPressed" Value="True">
-                                <Setter TargetName="Bd" Property="Background" Value="#E2E8F0"/>
+                                <Setter TargetName="Bd" Property="Opacity" Value="0.74"/>
                             </Trigger>
                             <Trigger Property="IsEnabled" Value="False">
                                 <Setter TargetName="Bd" Property="Opacity" Value="0.48"/>
@@ -843,41 +1294,38 @@ function New-NetFixGuiWindow {
             </Setter>
         </Style>
         <Style TargetType="Button" x:Key="PrimaryButton" BasedOn="{StaticResource ModernButton}">
-            <Setter Property="Background" Value="#2563EB"/>
-            <Setter Property="Foreground" Value="#FFFFFF"/>
-            <Setter Property="BorderBrush" Value="#1D4ED8"/>
-            <Style.Triggers>
-                <Trigger Property="IsMouseOver" Value="True">
-                    <Setter Property="Background" Value="#1D4ED8"/>
-                </Trigger>
-            </Style.Triggers>
+            <Setter Property="Background" Value="#2158CB"/>
+            <Setter Property="Foreground" Value="White"/>
+            <Setter Property="BorderBrush" Value="#204CA9"/>
         </Style>
         <Style TargetType="Button" x:Key="SuccessButton" BasedOn="{StaticResource ModernButton}">
-            <Setter Property="Background" Value="#16A34A"/>
-            <Setter Property="Foreground" Value="#FFFFFF"/>
+            <Setter Property="Background" Value="#067459"/>
+            <Setter Property="Foreground" Value="White"/>
             <Setter Property="BorderBrush" Value="#15803D"/>
         </Style>
         <Style TargetType="Button" x:Key="DangerButton" BasedOn="{StaticResource ModernButton}">
-            <Setter Property="Background" Value="#DC2626"/>
-            <Setter Property="Foreground" Value="#FFFFFF"/>
+            <Setter Property="Background" Value="#BD3042"/>
+            <Setter Property="Foreground" Value="White"/>
             <Setter Property="BorderBrush" Value="#B91C1C"/>
         </Style>
         <Style TargetType="Border" x:Key="CardStyle">
-            <Setter Property="Background" Value="#FFFFFF"/>
-            <Setter Property="BorderBrush" Value="#E2E8F0"/>
+            <Setter Property="Background" Value="{DynamicResource CardBrush}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource RuleBrush}"/>
             <Setter Property="BorderThickness" Value="1"/>
             <Setter Property="CornerRadius" Value="8"/>
             <Setter Property="Padding" Value="14"/>
             <Setter Property="Margin" Value="0,0,0,10"/>
         </Style>
         <Style TargetType="DataGrid">
-            <Setter Property="Background" Value="#FFFFFF"/>
-            <Setter Property="BorderBrush" Value="#CBD5E1"/>
+            <Setter Property="Foreground" Value="{DynamicResource InkBrush}"/>
+            <Setter Property="MinRowHeight" Value="24"/>
+            <Setter Property="Background" Value="{DynamicResource CardBrush}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource StrokeBrush}"/>
             <Setter Property="BorderThickness" Value="1"/>
-            <Setter Property="RowBackground" Value="#FFFFFF"/>
-            <Setter Property="AlternatingRowBackground" Value="#F8FAFC"/>
+            <Setter Property="RowBackground" Value="{DynamicResource CardBrush}"/>
+            <Setter Property="AlternatingRowBackground" Value="{DynamicResource InsetBrush}"/>
             <Setter Property="GridLinesVisibility" Value="Horizontal"/>
-            <Setter Property="HorizontalGridLinesBrush" Value="#E2E8F0"/>
+            <Setter Property="HorizontalGridLinesBrush" Value="{DynamicResource RuleBrush}"/>
             <Setter Property="HeadersVisibility" Value="Column"/>
             <Setter Property="RowHeaderWidth" Value="0"/>
             <Setter Property="AutoGenerateColumns" Value="False"/>
@@ -896,52 +1344,57 @@ function New-NetFixGuiWindow {
         </Grid.RowDefinitions>
 
         <!-- Header -->
-        <Border Grid.Row="0" Background="#FFFFFF" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8" Padding="14,10" Margin="0,0,0,8">
+        <Border Grid.Row="0" Background="{DynamicResource CardBrush}" BorderBrush="{DynamicResource RuleBrush}" BorderThickness="1" CornerRadius="8" Padding="14,10" Margin="0,0,0,8">
             <Grid>
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*"/>
                     <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
                 <StackPanel Grid.Column="0" Orientation="Vertical">
-                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                        <TextBlock Text="NetFix FriendPack" FontSize="20" FontWeight="Bold" Foreground="#0F172A"/>
-                        <Border Background="#EFF6FF" BorderBrush="#BFDBFE" BorderThickness="1" CornerRadius="5" Padding="7,2" Margin="10,0,0,0" VerticalAlignment="Center">
-                            <TextBlock x:Name="AppVersionText" Text="NetFix FriendPack" FontSize="12" FontWeight="SemiBold" Foreground="#1D4ED8"/>
+                    <WrapPanel VerticalAlignment="Center">
+                        <Border Background="#2158CB" CornerRadius="7" Width="30" Height="30" Margin="0,0,9,0">
+                            <Path Data="M 0,13 L 0,2 14,14 14,3 M 0,13 L 3,13 M 11,3 L 14,3" HorizontalAlignment="Center" VerticalAlignment="Center" Stroke="White" StrokeThickness="2.6" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
                         </Border>
-                        <Border x:Name="StatusBadgeBorder" Background="#E2E8F0" BorderBrush="#CBD5E1" BorderThickness="1" CornerRadius="5" Padding="8,2" Margin="8,0,0,0" VerticalAlignment="Center">
-                            <TextBlock x:Name="StatusBadgeText" Text="Загрузка..." FontSize="12" FontWeight="SemiBold" Foreground="#334155"/>
+                        <TextBlock VerticalAlignment="Center" Text="NetFix FriendPack" FontSize="20" FontWeight="Bold" Foreground="{DynamicResource InkBrush}"/>
+                        <Border Background="{DynamicResource TintBrush}" BorderBrush="{DynamicResource TintBorderBrush}" BorderThickness="1" CornerRadius="5" Padding="7,2" Margin="10,0,0,0" VerticalAlignment="Center">
+                            <TextBlock x:Name="AppVersionText" Text="NetFix FriendPack" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource LinkBrush}"/>
                         </Border>
-                    </StackPanel>
-                    <TextBlock Text="Управление обходом DPI (zapret2 / Flowseal), пакетная диагностика без прокси, DoH и обновление без VPN"
-                               FontSize="12" Foreground="#64748B" Margin="0,4,0,0"/>
+                        <Border x:Name="StatusBadgeBorder" Background="{DynamicResource RuleBrush}" BorderBrush="{DynamicResource StrokeBrush}" BorderThickness="1" CornerRadius="5" Padding="8,2" Margin="8,0,0,0" VerticalAlignment="Center">
+                            <TextBlock x:Name="StatusBadgeText" Text="Загрузка..." FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource QuietBrush}"/>
+                        </Border>
+                    </WrapPanel>
+                    <TextBlock x:Name="LiveText" Text="Контроль состояния службы" Foreground="{DynamicResource SoftBrush}" FontSize="12" Margin="40,2,0,0"/>
                 </StackPanel>
-                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                    <Border x:Name="PrivilegeBadgeBorder" Background="#FEF3C7" BorderBrush="#FCD34D" BorderThickness="1" CornerRadius="5" Padding="9,4" Margin="0,0,8,0" VerticalAlignment="Center">
-                        <TextBlock x:Name="PrivilegeBadgeText" Text="Обычный режим" FontSize="12" FontWeight="SemiBold" Foreground="#92400E"/>
+                <WrapPanel Grid.Column="1" MaxWidth="488" HorizontalAlignment="Right" VerticalAlignment="Center">
+                    <Button x:Name="ModeButton" Style="{StaticResource ModernButton}" Padding="9,5" Margin="0,2,6,2"/>
+                    <Button x:Name="ThemeButton" Style="{StaticResource ModernButton}" Padding="9,5" Margin="0,2,6,2"/>
+                    <Button x:Name="TrayButton" Content="В трей" ToolTip="Нажмите на значок NetFix в области уведомлений, чтобы вернуть окно" Style="{StaticResource ModernButton}" Padding="9,5" Margin="0,2,6,2"/>
+                    <Border x:Name="PrivilegeBadgeBorder" Background="{DynamicResource CautionTintBrush}" BorderBrush="{DynamicResource CautionLineBrush}" BorderThickness="1" CornerRadius="5" Padding="9,4" Margin="0,0,8,0" VerticalAlignment="Center">
+                        <TextBlock x:Name="PrivilegeBadgeText" Text="Пользователь" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource CautionBrush}"/>
                     </Border>
-                    <Button x:Name="ElevateButton" Content="Перезапустить от администратора" Style="{StaticResource ModernButton}" Margin="0,0,0,0"/>
-                </StackPanel>
+                    <Button x:Name="ElevateButton" Content="Повысить права" ToolTip="Перезапустить от имени администратора" Style="{StaticResource ModernButton}" Padding="9,5" Margin="0,2"/>
+                </WrapPanel>
             </Grid>
         </Border>
 
         <!-- Proxy Status Banner -->
-        <Border Grid.Row="1" Background="#EFF6FF" BorderBrush="#BFDBFE" BorderThickness="1" CornerRadius="6" Padding="10,6" Margin="0,0,0,8">
-            <StackPanel Orientation="Horizontal">
-                <TextBlock Text="Маршрут проверок: " FontWeight="SemiBold" Foreground="#1E40AF"/>
-                <TextBlock x:Name="ProxyStatusBannerText" Text="Определение системного прокси..." Foreground="#1E3A8A"/>
-            </StackPanel>
+        <Border Grid.Row="1" Background="{DynamicResource TintBrush}" BorderBrush="{DynamicResource TintBorderBrush}" BorderThickness="1" CornerRadius="6" Padding="10,6" Margin="0,0,0,8">
+            <DockPanel>
+                <TextBlock DockPanel.Dock="Left" Text="Маршрут проверок   " FontWeight="SemiBold" Foreground="{DynamicResource InfoBrush}"/>
+                <TextBlock TextWrapping="Wrap" x:Name="ProxyStatusBannerText" Text="Определение системного прокси..." Foreground="{DynamicResource DeepInfoBrush}"/>
+            </DockPanel>
         </Border>
 
         <!-- 6 Main Tabs -->
-        <TabControl x:Name="MainTabs" Grid.Row="2" Background="#FFFFFF" BorderBrush="#CBD5E1" Padding="10">
+        <TabControl Foreground="{DynamicResource InkBrush}" x:Name="MainTabs" Grid.Row="2" Background="{DynamicResource CardBrush}" BorderBrush="{DynamicResource StrokeBrush}" Padding="10">
             <!-- Tab 1: Обзор и служба -->
             <TabItem Header="Обзор и служба">
                 <ScrollViewer VerticalScrollBarVisibility="Auto">
                     <StackPanel Margin="4">
-                        <Border x:Name="RecoveryPanel" Visibility="Collapsed" Background="#FEF3C7" BorderBrush="#FCD34D" BorderThickness="1" CornerRadius="6" Padding="12" Margin="0,0,0,10">
+                        <Border x:Name="RecoveryPanel" Visibility="Collapsed" Background="{DynamicResource CautionTintBrush}" BorderBrush="{DynamicResource CautionLineBrush}" BorderThickness="1" CornerRadius="6" Padding="12" Margin="0,0,0,10">
                             <DockPanel>
                                 <Button x:Name="RecoverNowButton" DockPanel.Dock="Right" Content="Восстановить" Style="{StaticResource ModernButton}" Margin="14,0,0,0"/>
-                                <TextBlock x:Name="RecoveryMessage" TextWrapping="Wrap" Foreground="#92400E" VerticalAlignment="Center"/>
+                                <TextBlock x:Name="RecoveryMessage" TextWrapping="Wrap" Foreground="{DynamicResource CautionBrush}" VerticalAlignment="Center"/>
                             </DockPanel>
                         </Border>
                         <Border Style="{StaticResource CardStyle}">
@@ -950,7 +1403,14 @@ function New-NetFixGuiWindow {
                                 <TextBlock x:Name="QuickCheckText" Text="Служба, сеть, системный DNS и прямые HTTPS-запросы к example.com, Discord, YouTube и Steam." TextWrapping="Wrap" VerticalAlignment="Center"/>
                             </DockPanel>
                         </Border>
-                        <Border Style="{StaticResource CardStyle}">
+                        <Border x:Name="SimpleHint" Style="{StaticResource CardStyle}" Background="{DynamicResource TintBrush}" BorderBrush="{DynamicResource TintBorderBrush}" Padding="18,16">
+                            <StackPanel>
+                                <TextBlock x:Name="SimpleTitle" FontSize="18" FontWeight="SemiBold" Foreground="{DynamicResource DeepInfoBrush}"/>
+                                <TextBlock x:Name="SimpleAdvice" Margin="0,5,0,8" TextWrapping="Wrap" FontSize="14"/>
+                                <TextBlock Text="Профили, обновления, резервные копии и удаление доступны через «Все функции»." Foreground="{DynamicResource MutedBrush}" TextWrapping="Wrap"/>
+                            </StackPanel>
+                        </Border>
+                        <Border x:Name="TechnicalPanel" Style="{StaticResource CardStyle}">
                             <Grid>
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="190"/>
@@ -966,28 +1426,28 @@ function New-NetFixGuiWindow {
                                     <RowDefinition Height="Auto"/>
                                     <RowDefinition Height="Auto"/>
                                 </Grid.RowDefinitions>
-                                <TextBlock Grid.Row="0" Grid.Column="0" Text="Состояние службы:" FontWeight="SemiBold" Foreground="#475569" Margin="0,3"/>
+                                <TextBlock Grid.Row="0" Grid.Column="0" Text="Состояние службы:" FontWeight="SemiBold" Foreground="{DynamicResource MutedBrush}" Margin="0,3"/>
                                 <TextBlock x:Name="OverviewServiceStatusText" Grid.Row="0" Grid.Column="1" Text="—" Margin="0,3"/>
 
-                                <TextBlock Grid.Row="1" Grid.Column="0" Text="Активный профиль:" FontWeight="SemiBold" Foreground="#475569" Margin="0,3"/>
+                                <TextBlock Grid.Row="1" Grid.Column="0" Text="Активный профиль:" FontWeight="SemiBold" Foreground="{DynamicResource MutedBrush}" Margin="0,3"/>
                                 <TextBlock x:Name="OverviewProfileText" Grid.Row="1" Grid.Column="1" Text="—" Margin="0,3"/>
 
-                                <TextBlock Grid.Row="2" Grid.Column="0" Text="Автопоиск ТСПУ:" FontWeight="SemiBold" Foreground="#475569" Margin="0,3"/>
+                                <TextBlock Grid.Row="2" Grid.Column="0" Text="Автопоиск ТСПУ:" FontWeight="SemiBold" Foreground="{DynamicResource MutedBrush}" Margin="0,3"/>
                                 <TextBlock x:Name="OverviewAutoHostlistText" Grid.Row="2" Grid.Column="1" Text="—" Margin="0,3"/>
 
-                                <TextBlock Grid.Row="3" Grid.Column="0" Text="Шаблон Discord UDP:" FontWeight="SemiBold" Foreground="#475569" Margin="0,3"/>
+                                <TextBlock Grid.Row="3" Grid.Column="0" Text="Шаблон Discord UDP:" FontWeight="SemiBold" Foreground="{DynamicResource MutedBrush}" Margin="0,3"/>
                                 <TextBlock x:Name="OverviewDiscordText" Grid.Row="3" Grid.Column="1" Text="—" Margin="0,3"/>
 
-                                <TextBlock Grid.Row="4" Grid.Column="0" Text="DNS браузеров (DoH):" FontWeight="SemiBold" Foreground="#475569" Margin="0,3"/>
+                                <TextBlock Grid.Row="4" Grid.Column="0" Text="DNS браузеров (DoH):" FontWeight="SemiBold" Foreground="{DynamicResource MutedBrush}" Margin="0,3"/>
                                 <TextBlock x:Name="OverviewDohText" Grid.Row="4" Grid.Column="1" Text="—" TextWrapping="Wrap" Margin="0,3"/>
 
-                                <TextBlock Grid.Row="5" Grid.Column="0" Text="Драйвер WinDivert:" FontWeight="SemiBold" Foreground="#475569" Margin="0,3"/>
+                                <TextBlock Grid.Row="5" Grid.Column="0" Text="Драйвер WinDivert:" FontWeight="SemiBold" Foreground="{DynamicResource MutedBrush}" Margin="0,3"/>
                                 <TextBlock x:Name="OverviewWinDivertText" Grid.Row="5" Grid.Column="1" Text="—" TextWrapping="Wrap" Margin="0,3"/>
 
-                                <TextBlock Grid.Row="6" Grid.Column="0" Text="Системный прокси:" FontWeight="SemiBold" Foreground="#475569" Margin="0,3"/>
+                                <TextBlock Grid.Row="6" Grid.Column="0" Text="Системный прокси:" FontWeight="SemiBold" Foreground="{DynamicResource MutedBrush}" Margin="0,3"/>
                                 <TextBlock x:Name="OverviewProxyText" Grid.Row="6" Grid.Column="1" Text="—" TextWrapping="Wrap" Margin="0,3"/>
 
-                                <TextBlock Grid.Row="7" Grid.Column="0" Text="Каталог выполнения:" FontWeight="SemiBold" Foreground="#475569" Margin="0,3"/>
+                                <TextBlock Grid.Row="7" Grid.Column="0" Text="Каталог выполнения:" FontWeight="SemiBold" Foreground="{DynamicResource MutedBrush}" Margin="0,3"/>
                                 <TextBlock x:Name="OverviewRunDirText" Grid.Row="7" Grid.Column="1" Text="—" TextWrapping="Wrap" Margin="0,3"/>
                             </Grid>
                         </Border>
@@ -1004,17 +1464,28 @@ function New-NetFixGuiWindow {
                                     <Button x:Name="UndoButton" Content="Удалить и откатить (UNDO)" Style="{StaticResource DangerButton}" Margin="0,0,8,8"/>
                                 </WrapPanel>
                                 <TextBlock Text="Примечание: программа не является VPN, не добавляет корневые сертификаты и не меняет системный DNS сетевого адаптера. В обычном режиме без UAC доступны диагностика и просмотр профилей."
-                                           Foreground="#64748B" FontSize="12" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                                           Foreground="{DynamicResource SoftBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,4,0,0"/>
                             </StackPanel>
                         </Border>
-                        <Border Style="{StaticResource CardStyle}">
+                        <Border x:Name="BackupPanel" Style="{StaticResource CardStyle}">
                             <StackPanel>
                                 <TextBlock Text="Резервная копия настроек" FontSize="15" FontWeight="SemiBold" Margin="0,0,0,8"/>
                                 <WrapPanel>
                                     <Button x:Name="BackupButton" Content="Сохранить копию…" Style="{StaticResource ModernButton}" Margin="0,0,8,6"/>
                                     <Button x:Name="ImportSettingsButton" Content="Восстановить из ZIP…" Style="{StaticResource ModernButton}" Margin="0,0,8,6"/>
                                 </WrapPanel>
-                                <TextBlock x:Name="SettingsFeedbackText" Text="Личный ZIP содержит списки, профиль, шаблон Discord и параметры автообучения и обновлений. Не пересылайте его." TextWrapping="Wrap" Foreground="#475569"/>
+                                <TextBlock x:Name="SettingsFeedbackText" Text="Личный ZIP содержит списки, профиль, шаблон Discord и параметры автообучения и обновлений. Не пересылайте его." TextWrapping="Wrap" Foreground="{DynamicResource MutedBrush}"/>
+                            </StackPanel>
+                        </Border>
+                        <Border x:Name="ArchivePanel" Style="{StaticResource CardStyle}">
+                            <StackPanel>
+                                <TextBlock Text="Старые копии движка" FontSize="15" FontWeight="SemiBold" Margin="0,0,0,8"/>
+                                <WrapPanel>
+                                    <Button x:Name="ListArchivesButton" Content="Обновить список" Style="{StaticResource ModernButton}" Margin="0,0,8,6"/>
+                                    <ComboBox x:Name="ArchiveSelector" DisplayMemberPath="Display" Width="475" Margin="0,0,8,6" VerticalContentAlignment="Center" AutomationProperties.Name="Старая копия движка"/>
+                                    <Button x:Name="RemoveArchiveButton" Content="Удалить выбранную…" Style="{StaticResource DangerButton}" Margin="0,0,8,6"/>
+                                </WrapPanel>
+                                <TextBlock x:Name="ArchiveStatusText" Text="Текущая установка и копии для восстановления защищены. Список обновляется по запросу." Foreground="{DynamicResource MutedBrush}" TextWrapping="Wrap"/>
                             </StackPanel>
                         </Border>
                     </StackPanel>
@@ -1023,7 +1494,8 @@ function New-NetFixGuiWindow {
 
             <!-- Tab 2: Диагностика и сравнение -->
             <TabItem Header="Диагностика и сравнение">
-                <Grid Margin="4">
+                <ScrollViewer Margin="4" VerticalScrollBarVisibility="Auto">
+                <Grid Height="{Binding ViewportHeight, RelativeSource={RelativeSource AncestorType=ScrollViewer}}" MinHeight="450">
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="*"/>
@@ -1031,27 +1503,29 @@ function New-NetFixGuiWindow {
                         <RowDefinition Height="*"/>
                     </Grid.RowDefinitions>
 
-                    <Border Grid.Row="0" Style="{StaticResource CardStyle}">
+                    <Border Grid.Row="0" Style="{StaticResource CardStyle}" Padding="12,9">
                         <StackPanel>
-                            <WrapPanel Margin="0,0,0,8">
+                            <WrapPanel x:Name="AdvancedProbePanel" Margin="0,0,0,4">
                                 <StackPanel Margin="0,0,12,4">
-                                    <TextBlock Text="Домен для DNS-проверки:" FontSize="11" Foreground="#475569"/>
+                                    <TextBlock Text="Домен для DNS-проверки:" FontSize="11" Foreground="{DynamicResource MutedBrush}"/>
                                     <TextBox x:Name="CustomDomainTextBox" Text="www.youtube.com" Width="170" Padding="6,4"/>
                                 </StackPanel>
                                 <StackPanel Margin="0,0,12,4">
-                                    <TextBlock Text="Свой DoH URL (необязательно):" FontSize="11" Foreground="#475569"/>
-                                    <TextBox x:Name="CustomDohTextBox" Text="" Width="230" Padding="6,4"/>
+                                    <TextBlock Text="Свой DoH URL (необязательно):" FontSize="11" Foreground="{DynamicResource MutedBrush}"/>
+                                    <TextBox x:Name="CustomDohTextBox" Text="" Width="190" Padding="6,4"/>
                                 </StackPanel>
                                 <StackPanel Margin="0,0,12,4">
-                                    <TextBlock Text="ID предмета Steam Workshop:" FontSize="11" Foreground="#475569"/>
+                                    <TextBlock Text="ID предмета Steam Workshop:" FontSize="11" Foreground="{DynamicResource MutedBrush}"/>
                                     <TextBox x:Name="WorkshopIdTextBox" Text="" Width="150" Padding="6,4"/>
                                 </StackPanel>
-                                <CheckBox x:Name="IncludeSystemDnsCheckBox" Content="Включить системный DNS" IsChecked="True" VerticalAlignment="Bottom" Margin="0,0,12,8"/>
-                                <Button x:Name="RunBatchDiagButton" Content="Запустить пакетную проверку" Style="{StaticResource PrimaryButton}" VerticalAlignment="Bottom" Margin="0,0,8,4"/>
+                                <CheckBox x:Name="IncludeSystemDnsCheckBox" Content="Проверить системный DNS" IsChecked="True" VerticalAlignment="Bottom" Margin="0,0,12,8"/>
+                                <Button x:Name="RunBatchDiagButton" Content="Проверить всё" Style="{StaticResource PrimaryButton}" VerticalAlignment="Bottom" Margin="0,0,8,4"/>
                                 <Button x:Name="CancelDiagButton" Content="Отмена" Style="{StaticResource DangerButton}" IsEnabled="False" VerticalAlignment="Bottom" Margin="0,0,0,4"/>
                             </WrapPanel>
-                            <TextBlock x:Name="DiagnosticsSummaryText" Text="Нажмите «Запустить пакетную проверку» для тестирования DoH, DNS по UDP/53 открытым текстом, HTTPS до 32 КиБ, Steam Workshop и STUN без прокси. Голос в Discord проверьте звонком."
-                                       Foreground="#475569" FontSize="12" TextWrapping="Wrap"/>
+                            <TextBlock x:Name="AdvancedProbeNote" Text="Проверяются DoH, открытый DNS по UDP/53, HTTPS до 32 КиБ, Steam Workshop и STUN без прокси. Голос в Discord проверьте звонком."
+                                       Foreground="{DynamicResource MutedBrush}" FontSize="12" TextWrapping="Wrap"/>
+                            <TextBlock x:Name="DiagnosticsSummaryText" Text="Для первого замера нажмите «Быстрая проверка» на вкладке обзора."
+                                       Foreground="{DynamicResource MutedBrush}" FontSize="12" TextWrapping="Wrap"/>
                         </StackPanel>
                     </Border>
 
@@ -1060,10 +1534,10 @@ function New-NetFixGuiWindow {
                             <Style TargetType="DataGridRow">
                                 <Style.Triggers>
                                     <DataTrigger Binding="{Binding Status}" Value="OK">
-                                        <Setter Property="Background" Value="#F0FDF4"/>
+                                        <Setter Property="Background" Value="{DynamicResource GoodRowBrush}"/>
                                     </DataTrigger>
                                     <DataTrigger Binding="{Binding Status}" Value="FAIL">
-                                        <Setter Property="Background" Value="#FEF2F2"/>
+                                        <Setter Property="Background" Value="{DynamicResource FaultRowBrush}"/>
                                     </DataTrigger>
                                 </Style.Triggers>
                             </Style>
@@ -1071,17 +1545,17 @@ function New-NetFixGuiWindow {
                         <DataGrid.Columns>
                             <DataGridTextColumn Header="Ресурс" Binding="{Binding Label}" Width="190"/>
                             <DataGridTextColumn Header="Категория" Binding="{Binding Category}" Width="95"/>
-                            <DataGridTextColumn Header="Протокол" Binding="{Binding Transport}" Width="75"/>
+                            <DataGridTextColumn Header="Протокол" Binding="{Binding Transport}" Width="82"/>
                             <DataGridTextColumn Header="Статус" Binding="{Binding Status}" Width="65"/>
                             <DataGridTextColumn Header="Код" Binding="{Binding HttpCode}" Width="55"/>
-                            <DataGridTextColumn Header="Задержка, мс" Binding="{Binding LatencyMs, TargetNullValue=—}" Width="90"/>
+                            <DataGridTextColumn Header="Задержка, мс" Binding="{Binding LatencyMs, TargetNullValue=—}" Width="106"/>
                             <DataGridTextColumn Header="Байт" Binding="{Binding BytesRead}" Width="70"/>
                             <DataGridTextColumn Header="IP" Binding="{Binding ResolvedIp}" Width="115"/>
                             <DataGridTextColumn Header="Детали" Binding="{Binding Note}" Width="*"/>
                         </DataGrid.Columns>
                     </DataGrid>
 
-                    <Border Grid.Row="2" Background="#F8FAFC" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="6" Padding="8" Margin="0,0,0,8">
+                    <Border Grid.Row="2" Background="{DynamicResource InsetBrush}" BorderBrush="{DynamicResource RuleBrush}" BorderThickness="1" CornerRadius="6" Padding="8" Margin="0,0,0,8">
                         <StackPanel>
                             <WrapPanel Margin="0,0,0,4">
                                 <TextBlock Text="Снимок A:" VerticalAlignment="Center" Margin="0,0,6,0" FontWeight="SemiBold"/>
@@ -1095,7 +1569,12 @@ function New-NetFixGuiWindow {
                                 <Button x:Name="CopySummaryButton" Content="Копировать" Style="{StaticResource ModernButton}" Margin="0,0,6,0"/>
                                 <Button x:Name="ShareSummaryButton" Content="Сводка без адресов" ToolTip="Скопировать только количество проверок и их результаты" Style="{StaticResource ModernButton}"/>
                             </WrapPanel>
-                            <TextBlock x:Name="ComparisonSummaryText" TextWrapping="Wrap" Text="Снимки сохраняются автоматически после каждого замера в рамках сеанса." Foreground="#475569" FontSize="12"/>
+                            <WrapPanel Margin="0,3,0,4">
+                                <CheckBox x:Name="KeepHistoryCheckBox" Content="Запоминать замеры на этом ПК" VerticalAlignment="Center" ToolTip="Будут сохранены домены и результаты последних 20 замеров. Снятие флажка удалит файл истории."/>
+                                <Button x:Name="ClearHistoryButton" Content="Очистить историю" Style="{StaticResource ModernButton}" Padding="8,3" Margin="12,0"/>
+                                <TextBlock x:Name="HistoryStatusText" Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center"/>
+                            </WrapPanel>
+                            <TextBlock x:Name="ComparisonSummaryText" TextWrapping="Wrap" Text="Снимки сохраняются автоматически после каждого замера в рамках сеанса." Foreground="{DynamicResource MutedBrush}" FontSize="12"/>
                         </StackPanel>
                     </Border>
 
@@ -1104,16 +1583,16 @@ function New-NetFixGuiWindow {
                             <Style TargetType="DataGridRow">
                                 <Style.Triggers>
                                     <DataTrigger Binding="{Binding Verdict}" Value="Восстановление">
-                                        <Setter Property="Background" Value="#DCFCE7"/>
+                                        <Setter Property="Background" Value="{DynamicResource GoodTintBrush}"/>
                                     </DataTrigger>
                                     <DataTrigger Binding="{Binding Verdict}" Value="Улучшение">
-                                        <Setter Property="Background" Value="#DCFCE7"/>
+                                        <Setter Property="Background" Value="{DynamicResource GoodTintBrush}"/>
                                     </DataTrigger>
                                     <DataTrigger Binding="{Binding Verdict}" Value="Ухудшение">
-                                        <Setter Property="Background" Value="#FEF3C7"/>
+                                        <Setter Property="Background" Value="{DynamicResource CautionTintBrush}"/>
                                     </DataTrigger>
                                     <DataTrigger Binding="{Binding Verdict}" Value="Отказ">
-                                        <Setter Property="Background" Value="#FEE2E2"/>
+                                        <Setter Property="Background" Value="{DynamicResource FaultTintBrush}"/>
                                     </DataTrigger>
                                 </Style.Triggers>
                             </Style>
@@ -1121,7 +1600,7 @@ function New-NetFixGuiWindow {
                         <DataGrid.Columns>
                             <DataGridTextColumn Header="Ресурс" Binding="{Binding Label}" Width="180"/>
                             <DataGridTextColumn Header="Категория" Binding="{Binding Category}" Width="90"/>
-                            <DataGridTextColumn Header="Протокол" Binding="{Binding Transport}" Width="75"/>
+                            <DataGridTextColumn Header="Протокол" Binding="{Binding Transport}" Width="82"/>
                             <DataGridTextColumn Header="До" Binding="{Binding BeforeStatus}" Width="60"/>
                             <DataGridTextColumn Header="После" Binding="{Binding AfterStatus}" Width="60"/>
                             <DataGridTextColumn Header="До, мс" Binding="{Binding BeforeMs, TargetNullValue=—}" Width="70"/>
@@ -1133,18 +1612,30 @@ function New-NetFixGuiWindow {
                         </DataGrid.Columns>
                     </DataGrid>
                 </Grid>
+                </ScrollViewer>
             </TabItem>
 
             <!-- Tab 3: Профили и списки -->
             <TabItem Header="Профили и списки">
                 <Grid Margin="4">
                     <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="340"/>
+                        <ColumnDefinition Width="370"/>
                         <ColumnDefinition Width="*"/>
                     </Grid.ColumnDefinitions>
 
                     <!-- Left: Profiles & Trial Switch -->
-                    <Border Grid.Column="0" Style="{StaticResource CardStyle}" Margin="0,0,10,0">
+                    <ScrollViewer Margin="0,0,10,0" VerticalScrollBarVisibility="Auto">
+                    <Border Margin="0" Height="{Binding ViewportHeight, RelativeSource={RelativeSource AncestorType=ScrollViewer}}">
+                        <Border.Style>
+                            <Style TargetType="Border" BasedOn="{StaticResource CardStyle}">
+                                <Setter Property="MinHeight" Value="425"/>
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding IsExpanded, ElementName=ProfileDetails}" Value="True">
+                                        <Setter Property="MinHeight" Value="505"/>
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </Border.Style>
                         <Grid>
                             <Grid.RowDefinitions>
                                 <RowDefinition Height="Auto"/>
@@ -1153,29 +1644,35 @@ function New-NetFixGuiWindow {
                                 <RowDefinition Height="Auto"/>
                                 <RowDefinition Height="Auto"/>
                             </Grid.RowDefinitions>
-                            <TextBlock Grid.Row="0" Text="Профили обхода Flowseal (25 шт.)" FontWeight="SemiBold" FontSize="14" Margin="0,0,0,4"/>
+                            <TextBlock x:Name="ProfilesTitle" Grid.Row="0" Text="Профили" FontWeight="SemiBold" FontSize="14" Margin="0,0,0,4"/>
                             <TextBlock x:Name="TcpTimestampsWarningText" Grid.Row="1" Text="" FontSize="11" TextWrapping="Wrap" Margin="0,0,0,6"/>
                             <ListBox x:Name="ProfilesListBox" Grid.Row="2" DisplayMemberPath="DisplayText" Margin="0,0,0,8"/>
 
                             <StackPanel Grid.Row="3" Margin="0,0,0,8">
-                                <TextBlock Text="Цель пробного замера (До / После):" FontSize="11" Foreground="#475569"/>
+                                <TextBlock Text="Цель пробного замера (До / После):" FontSize="11" Foreground="{DynamicResource MutedBrush}"/>
                                 <ComboBox x:Name="TrialGoalCombo" Margin="0,2,0,4"/>
                                 <TextBox x:Name="TrialCustomUriTextBox" Text="https://www.youtube.com/" Padding="5,3" Margin="0,0,0,6"/>
                                 <WrapPanel>
                                     <Button x:Name="TrialSwitchButton" Content="Пробное переключение" Style="{StaticResource PrimaryButton}" Margin="0,0,6,6"/>
-                                    <Button x:Name="QuickSwitchButton" Content="Переключить быстро" Style="{StaticResource ModernButton}" Margin="0,0,0,6"/>
+                                    <Button x:Name="QuickSwitchButton" Content="Сразу" ToolTip="Переключить профиль без пробного замера" Style="{StaticResource ModernButton}" Margin="0,0,0,6"/>
                                 </WrapPanel>
                                 <WrapPanel>
                                     <Button x:Name="ConfirmTrialProfileButton" Content="Оставить профиль" Style="{StaticResource SuccessButton}" IsEnabled="False" Margin="0,0,6,4"/>
                                     <Button x:Name="RollbackTrialProfileButton" Content="Откатить" Style="{StaticResource DangerButton}" IsEnabled="False" Margin="0,0,0,4"/>
                                 </WrapPanel>
-                                <TextBlock x:Name="TrialStatusText" Text="" FontSize="12" TextWrapping="Wrap" Foreground="#334155"/>
+                                <ScrollViewer MaxHeight="62" VerticalScrollBarVisibility="Auto">
+                                    <TextBlock x:Name="TrialStatusText" Text="" FontSize="12" TextWrapping="Wrap" Foreground="{DynamicResource QuietBrush}"/>
+                                </ScrollViewer>
                             </StackPanel>
 
-                            <TextBox x:Name="ProfileDetailsTextBox" Grid.Row="4" Height="90" IsReadOnly="True" TextWrapping="Wrap"
-                                     VerticalScrollBarVisibility="Auto" FontFamily="Consolas" FontSize="11" Background="#F8FAFC"/>
+                            <Expander x:Name="ProfileDetails" Grid.Row="4" Header="Параметры профиля" Foreground="{DynamicResource MutedBrush}">
+                                <TextBox x:Name="ProfileDetailsTextBox" Height="72" IsReadOnly="True" TextWrapping="Wrap"
+                                     VerticalScrollBarVisibility="Auto" FontFamily="Consolas" FontSize="11" Background="{DynamicResource InsetBrush}"/>
+                            </Expander>
                         </Grid>
                     </Border>
+
+                    </ScrollViewer>
 
                     <!-- Right: Autohostlist, User Lists & Discord UDP -->
                     <ScrollViewer Grid.Column="1" VerticalScrollBarVisibility="Auto">
@@ -1204,7 +1701,7 @@ function New-NetFixGuiWindow {
                                 <Button x:Name="SaveUserListButton" Content="Сохранить список" Style="{StaticResource PrimaryButton}" Margin="0,0,6,0"/>
                                 <Button x:Name="ReloadListButton" Content="Перечитать" Style="{StaticResource ModernButton}"/>
                             </WrapPanel>
-                                    <TextBlock x:Name="ListOverlapWarningText" Text="" FontSize="11" Foreground="#B45309" TextWrapping="Wrap" Margin="0,0,0,4"/>
+                                    <TextBlock x:Name="ListOverlapWarningText" Text="" FontSize="11" Foreground="{DynamicResource WarningBrush}" TextWrapping="Wrap" Margin="0,0,0,4"/>
                                     <TextBox x:Name="UserListEditorTextBox" Height="115" AcceptsReturn="True" VerticalScrollBarVisibility="Auto"
                                              FontFamily="Consolas" FontSize="12"/>
                                 </StackPanel>
@@ -1212,11 +1709,11 @@ function New-NetFixGuiWindow {
 
                             <Border Style="{StaticResource CardStyle}">
                                 <StackPanel>
-                                    <TextBlock Text="Шаблон голоса Discord UDP (ACTIVE_DISCORD_UDP.bin, 13 вариантов)" FontWeight="SemiBold" FontSize="14" Margin="0,0,0,6"/>
+                                    <TextBlock Text="Шаблон голоса Discord UDP" FontWeight="SemiBold" FontSize="14" Margin="0,0,0,6"/>
                                     <WrapPanel>
                                         <ComboBox x:Name="DiscordTemplatesCombo" DisplayMemberPath="Label" Width="280" Margin="0,0,8,4"/>
                                         <Button x:Name="ApplyDiscordTemplateButton" Content="Применить шаблон Discord UDP" Style="{StaticResource PrimaryButton}" Margin="0,0,10,4"/>
-                                        <TextBlock x:Name="ActiveDiscordTemplateText" Text="Активный шаблон: —" VerticalAlignment="Center" Foreground="#475569"/>
+                                        <TextBlock x:Name="ActiveDiscordTemplateText" Text="Активный шаблон: —" VerticalAlignment="Center" Foreground="{DynamicResource MutedBrush}"/>
                                     </WrapPanel>
                                 </StackPanel>
                             </Border>
@@ -1238,9 +1735,9 @@ function New-NetFixGuiWindow {
                                 <DataGrid x:Name="DohAvailabilityGrid" Height="170">
                                     <DataGrid.Columns>
                                         <DataGridTextColumn Header="Резолвер" Binding="{Binding Label}" Width="190"/>
-                                        <DataGridTextColumn Header="Протокол" Binding="{Binding Transport}" Width="75"/>
+                                        <DataGridTextColumn Header="Протокол" Binding="{Binding Transport}" Width="82"/>
                                         <DataGridTextColumn Header="Статус" Binding="{Binding Status}" Width="65"/>
-                                        <DataGridTextColumn Header="Задержка, мс" Binding="{Binding LatencyMs, TargetNullValue=—}" Width="90"/>
+                                        <DataGridTextColumn Header="Задержка, мс" Binding="{Binding LatencyMs, TargetNullValue=—}" Width="106"/>
                                         <DataGridTextColumn Header="IP" Binding="{Binding ResolvedIp}" Width="120"/>
                                         <DataGridTextColumn Header="Примечание" Binding="{Binding Note}" Width="*"/>
                                     </DataGrid.Columns>
@@ -1251,14 +1748,14 @@ function New-NetFixGuiWindow {
                         <Border Style="{StaticResource CardStyle}">
                             <StackPanel>
                                 <TextBlock Text="Настройка политик защищённого DNS для Google Chrome (83+) и Mozilla Firefox (124+)" FontWeight="SemiBold" FontSize="15" Margin="0,0,0,8"/>
-                                <TextBlock x:Name="BrowserPoliciesText" Text="Текущие политики NetFix: —" Foreground="#334155" TextWrapping="Wrap" Margin="0,0,0,10"/>
+                                <TextBlock x:Name="BrowserPoliciesText" Text="Текущие политики NetFix: —" Foreground="{DynamicResource QuietBrush}" TextWrapping="Wrap" Margin="0,0,0,10"/>
                                 <WrapPanel Margin="0,0,0,10">
                                     <StackPanel Margin="0,0,14,4">
-                                        <TextBlock Text="Провайдер DoH:" FontSize="11" Foreground="#475569"/>
+                                        <TextBlock Text="Провайдер DoH:" FontSize="11" Foreground="{DynamicResource MutedBrush}"/>
                                         <ComboBox x:Name="DohResolverCombo" DisplayMemberPath="Label" Width="280"/>
                                     </StackPanel>
                                     <StackPanel Margin="0,0,14,4">
-                                        <TextBlock Text="Режим применения:" FontSize="11" Foreground="#475569"/>
+                                        <TextBlock Text="Режим применения:" FontSize="11" Foreground="{DynamicResource MutedBrush}"/>
                                         <ComboBox x:Name="DohModeCombo" DisplayMemberPath="Label" Width="280"/>
                                     </StackPanel>
                                 </WrapPanel>
@@ -1270,7 +1767,7 @@ function New-NetFixGuiWindow {
                                     <Button x:Name="UndoAllDohButton" Content="Отключить все DoH-политики NetFix" Style="{StaticResource DangerButton}" Margin="0,0,0,6"/>
                                 </WrapPanel>
                                 <TextBlock Text="Политика записывается только для неуправляемых домашних ПК без существующих политик браузера. После изменения полностью перезапустите браузер (проверка: chrome://policy или about:policies)."
-                                           Foreground="#64748B" FontSize="12" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                                           Foreground="{DynamicResource SoftBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,4,0,0"/>
                             </StackPanel>
                         </Border>
                     </StackPanel>
@@ -1283,12 +1780,12 @@ function New-NetFixGuiWindow {
                     <StackPanel Margin="4">
                         <Border Style="{StaticResource CardStyle}">
                             <StackPanel>
-                                <TextBlock Text="Обновление NetFix FriendPack в 1 клик без VPN (api.github.com + codeload.github.com)" FontWeight="SemiBold" FontSize="15" Margin="0,0,0,8"/>
+                                <TextBlock Text="Обновление NetFix FriendPack с GitHub" FontWeight="SemiBold" FontSize="15" Margin="0,0,0,8"/>
                                 <WrapPanel Margin="0,0,0,6">
                                     <Button x:Name="CheckNetFixUpdateButton" Content="Проверить обновление" Style="{StaticResource ModernButton}" Margin="0,0,8,4"/>
-                                    <Button x:Name="UpdateNetFixButton" Content="Обновить NetFix в 1 клик (без VPN)" Style="{StaticResource PrimaryButton}" Margin="0,0,8,4"/>
+                                    <Button x:Name="UpdateNetFixButton" Content="Обновить NetFix…" Style="{StaticResource PrimaryButton}" Margin="0,0,8,4"/>
                                 </WrapPanel>
-                                <TextBlock x:Name="NetFixUpdateStatusText" Text="Проверяет SHA256SUMS.txt и подпись WinDivert64.sys, не обращается к release-assets.githubusercontent.com." Foreground="#475569" TextWrapping="Wrap"/>
+                                <TextBlock x:Name="NetFixUpdateStatusText" Text="Проверяет SHA256SUMS.txt и подпись WinDivert64.sys, не обращается к release-assets.githubusercontent.com." Foreground="{DynamicResource MutedBrush}" TextWrapping="Wrap"/>
                             </StackPanel>
                         </Border>
 
@@ -1299,19 +1796,19 @@ function New-NetFixGuiWindow {
                                     <Button x:Name="DownloadFlowsealButton" Content="Скачать свежий Flowseal (codeload)" Style="{StaticResource ModernButton}" Margin="0,0,12,4"/>
                                     <CheckBox x:Name="AllowFlowsealAssetCheckBox" Content="Разрешить release-asset (если codeload без бинарников и есть VPN)" VerticalAlignment="Center"/>
                                 </WrapPanel>
-                                <TextBlock x:Name="FlowsealStatusText" Text="Готово к проверке последнего релиза Flowseal." Foreground="#475569" TextWrapping="Wrap"/>
+                                <TextBlock x:Name="FlowsealStatusText" Text="Готово к проверке последнего релиза Flowseal." Foreground="{DynamicResource MutedBrush}" TextWrapping="Wrap"/>
                             </StackPanel>
                         </Border>
 
                         <Border Style="{StaticResource CardStyle}">
                             <StackPanel>
-                                <TextBlock Text="Подкинуть новый zapret (с немедленным сравнительным тестом и откатом)" FontWeight="SemiBold" FontSize="15" Margin="0,0,0,8"/>
-                                <TextBlock Text="Способ 1 — скачать и проверить из релиза по кнопке:" FontSize="12" Foreground="#475569" Margin="0,0,0,4"/>
+                                <TextBlock Text="Пробный запуск другого движка zapret с возможностью отката" FontWeight="SemiBold" FontSize="15" Margin="0,0,0,8"/>
+                                <TextBlock Text="Способ 1 — скачать и проверить из релиза по кнопке:" FontSize="12" Foreground="{DynamicResource MutedBrush}" Margin="0,0,0,4"/>
                                 <WrapPanel Margin="0,0,0,10">
-                                    <Button x:Name="DropInNetFixReleaseButton" Content="Подкинуть из релиза NetFix" Style="{StaticResource PrimaryButton}" Margin="0,0,8,4"/>
-                                    <Button x:Name="DropInFlowsealReleaseButton" Content="Подкинуть из релиза Flowseal" Style="{StaticResource ModernButton}" Margin="0,0,0,4"/>
+                                    <Button x:Name="DropInNetFixReleaseButton" Content="Из релиза NetFix…" Style="{StaticResource PrimaryButton}" Margin="0,0,8,4"/>
+                                    <Button x:Name="DropInFlowsealReleaseButton" Content="Из релиза Flowseal…" Style="{StaticResource ModernButton}" Margin="0,0,0,4"/>
                                 </WrapPanel>
-                                <TextBlock Text="Способ 2 — выбрать локальную папку (или bin\) или .zip архив:" FontSize="12" Foreground="#475569" Margin="0,0,0,4"/>
+                                <TextBlock Text="Способ 2 — выбрать локальную папку (или bin\) или .zip архив:" FontSize="12" Foreground="{DynamicResource MutedBrush}" Margin="0,0,0,4"/>
                                 <DockPanel Margin="0,0,0,8">
                                     <Button x:Name="BrowseZapretFolderButton" Content="Выбрать папку..." Style="{StaticResource ModernButton}" DockPanel.Dock="Right" Margin="6,0,0,0"/>
                                     <Button x:Name="BrowseZapretZipButton" Content="Выбрать .zip..." Style="{StaticResource ModernButton}" DockPanel.Dock="Right" Margin="6,0,0,0"/>
@@ -1322,22 +1819,22 @@ function New-NetFixGuiWindow {
                                     <Button x:Name="ConfirmZapretButton" Content="Оставить новый zapret" Style="{StaticResource SuccessButton}" IsEnabled="False" Margin="0,0,8,4"/>
                                     <Button x:Name="RollbackZapretButton" Content="Откатить" Style="{StaticResource DangerButton}" IsEnabled="False" Margin="0,0,0,4"/>
                                 </WrapPanel>
-                                <TextBlock x:Name="ZapretTrialStatusText" Text="Проверка включает валидацию подписи WinDivert64.sys, dry-run winws2.exe и пакетный замер До / После." Foreground="#475569" TextWrapping="Wrap" Margin="0,0,0,8"/>
+                                <TextBlock x:Name="ZapretTrialStatusText" Text="Проверка включает валидацию подписи WinDivert64.sys, dry-run winws2.exe и пакетный замер До / После." Foreground="{DynamicResource MutedBrush}" TextWrapping="Wrap" Margin="0,0,0,8"/>
                                 <DataGrid x:Name="ZapretComparisonGrid" Height="180">
                                     <DataGrid.RowStyle>
                                         <Style TargetType="DataGridRow">
                                             <Style.Triggers>
                                                 <DataTrigger Binding="{Binding Verdict}" Value="Восстановление">
-                                                    <Setter Property="Background" Value="#DCFCE7"/>
+                                                    <Setter Property="Background" Value="{DynamicResource GoodTintBrush}"/>
                                                 </DataTrigger>
                                                 <DataTrigger Binding="{Binding Verdict}" Value="Улучшение">
-                                                    <Setter Property="Background" Value="#DCFCE7"/>
+                                                    <Setter Property="Background" Value="{DynamicResource GoodTintBrush}"/>
                                                 </DataTrigger>
                                                 <DataTrigger Binding="{Binding Verdict}" Value="Ухудшение">
-                                                    <Setter Property="Background" Value="#FEF3C7"/>
+                                                    <Setter Property="Background" Value="{DynamicResource CautionTintBrush}"/>
                                                 </DataTrigger>
                                                 <DataTrigger Binding="{Binding Verdict}" Value="Отказ">
-                                                    <Setter Property="Background" Value="#FEE2E2"/>
+                                                    <Setter Property="Background" Value="{DynamicResource FaultTintBrush}"/>
                                                 </DataTrigger>
                                             </Style.Triggers>
                                         </Style>
@@ -1371,21 +1868,21 @@ function New-NetFixGuiWindow {
                         <Button x:Name="SaveLogButton" Content="Сохранить в файл..." Style="{StaticResource ModernButton}"/>
                     </WrapPanel>
                     <TextBox x:Name="LogTextBox" Grid.Row="1" IsReadOnly="True" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
-                             TextWrapping="NoWrap" FontFamily="Consolas" FontSize="12" Background="#0F172A" Foreground="#E2E8F0" Padding="8"/>
+                             TextWrapping="NoWrap" FontFamily="Consolas" FontSize="12" Background="#0C1522" Foreground="#E2EBF6" Padding="8"/>
                 </Grid>
             </TabItem>
         </TabControl>
 
         <!-- Footer Status & Operation Lock Bar -->
-        <Border Grid.Row="3" Background="#FFFFFF" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="6" Padding="10,6" Margin="0,8,0,0">
+        <Border Grid.Row="3" Background="{DynamicResource CardBrush}" BorderBrush="{DynamicResource RuleBrush}" BorderThickness="1" CornerRadius="6" Padding="10,6" Margin="0,8,0,0">
             <Grid>
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*"/>
                     <ColumnDefinition Width="180"/>
                     <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
-                <TextBlock x:Name="OperationStatusText" Grid.Column="0" Text="Готово" VerticalAlignment="Center" Foreground="#334155"/>
-                <ProgressBar x:Name="OperationProgressBar" Grid.Column="1" Height="14" Margin="10,0" Minimum="0" Maximum="100" Value="0" VerticalAlignment="Center"/>
+                <TextBlock TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" x:Name="OperationStatusText" Grid.Column="0" Text="Готово" VerticalAlignment="Center" Foreground="{DynamicResource QuietBrush}"/>
+                <ProgressBar x:Name="OperationProgressBar" Grid.Column="1" Background="{DynamicResource RuleBrush}" BorderThickness="0" Height="6" Margin="10,0" Minimum="0" Maximum="100" Value="0" VerticalAlignment="Center"/>
                 <Button x:Name="HeaderCancelButton" Grid.Column="2" Content="Отмена" Style="{StaticResource DangerButton}" Padding="10,4" IsEnabled="False"/>
             </Grid>
         </Border>
@@ -1401,6 +1898,8 @@ function New-NetFixGuiWindow {
     }
 
     $controlNames = @(
+        'ListArchivesButton', 'RemoveArchiveButton', 'ArchiveSelector', 'ArchiveStatusText', 'SimpleTitle', 'SimpleAdvice',
+        'ThemeButton', 'ModeButton', 'TrayButton', 'LiveText', 'TechnicalPanel', 'SimpleHint', 'BackupPanel', 'ArchivePanel', 'AdvancedProbePanel', 'AdvancedProbeNote',
         'MainTabs', 'AppVersionText', 'StatusBadgeBorder', 'StatusBadgeText',
         'PrivilegeBadgeBorder', 'PrivilegeBadgeText', 'ElevateButton', 'ProxyStatusBannerText',
         'QuickCheckButton', 'QuickCheckText', 'BackupButton', 'ImportSettingsButton', 'SettingsFeedbackText',
@@ -1410,9 +1909,10 @@ function New-NetFixGuiWindow {
         'RefreshStatusButton', 'InstallButton', 'StartServiceButton', 'StopServiceButton', 'RepairButton', 'UndoButton',
         'CustomDomainTextBox', 'CustomDohTextBox', 'WorkshopIdTextBox', 'IncludeSystemDnsCheckBox',
         'RunBatchDiagButton', 'CancelDiagButton', 'DiagnosticsSummaryText', 'DiagnosticsResultsGrid',
+        'KeepHistoryCheckBox', 'ClearHistoryButton', 'HistoryStatusText',
         'SnapshotASelector', 'SnapshotBSelector', 'CompareSnapshotsButton', 'ComparisonSummaryText', 'ComparisonGrid',
         'ExportTxtButton', 'ExportCsvButton', 'ExportJsonButton', 'CopySummaryButton', 'ShareSummaryButton',
-        'ProfilesListBox', 'TcpTimestampsWarningText', 'ProfileDetailsTextBox',
+        'ProfilesTitle', 'ProfilesListBox', 'TcpTimestampsWarningText', 'ProfileDetailsTextBox',
         'TrialGoalCombo', 'TrialCustomUriTextBox', 'TrialSwitchButton', 'QuickSwitchButton',
         'ConfirmTrialProfileButton', 'RollbackTrialProfileButton', 'TrialStatusText',
         'AutoHostlistStatusText', 'AutoHostlistToggleButton', 'AutoHostlistListBox',
@@ -1450,8 +1950,17 @@ function New-NetFixGuiWindow {
         EditorFile          = ''
         EditorOriginal      = ''
         EditorHash          = ''
+        Simple              = $false
+        Dark                = $false
+        Closed              = $false
+        Tray                = $null
+        WindowState         = 'Normal'
+        ServiceStamp        = ''
+        CheckingStatus      = $false
+        PollAt              = [DateTime]::UtcNow.AddSeconds(5)
         LastStatus          = $null
         RecoveryToken       = ''
+        HistoryId           = ''
         LastComparison      = $null
         RefreshingSnapshots = $false
         ActiveWorker        = $null
@@ -1466,6 +1975,14 @@ function New-NetFixGuiWindow {
         Refresh-GuiStatus -Ctrl $this
     }
     $ctrl | Add-Member -MemberType ScriptMethod -Name 'Cleanup' -Value {
+        if ($this.Closed) { return }
+        $this.Closed = $true
+        if ($this.Tray) {
+            try {
+                $this.Tray.Visible = $false
+                if ($this.Tray.ContextMenuStrip) { $this.Tray.ContextMenuStrip.Dispose() }
+            } finally { $this.Tray.Dispose(); $this.Tray = $null }
+        }
         if ($this.Timer) {
             try { $this.Timer.Stop() } catch {}
         }
@@ -1475,7 +1992,16 @@ function New-NetFixGuiWindow {
         }
     }
 
+    # На экранах с масштабированием кнопки и строка состояния должны оставаться доступными.
+    $area = [Windows.SystemParameters]::WorkArea
+    if ($area.Width -gt 0 -and $area.Height -gt 0) {
+        $window.MinWidth = [Math]::Min($window.MinWidth, $area.Width)
+        $window.MinHeight = [Math]::Min($window.MinHeight, $area.Height)
+        $window.Width = [Math]::Min($window.Width, $area.Width)
+        $window.Height = [Math]::Min($window.Height, $area.Height)
+    }
     $window.Tag = $ctrl
+    Initialize-GuiPreference $ctrl
 
     # Initialize static combos
     $controls['TrialGoalCombo'].DisplayMemberPath = 'Label'
@@ -1525,6 +2051,10 @@ function New-NetFixGuiWindow {
     $timer.Add_Tick({
         $c = $this.Tag
         if ($null -eq $c) { return }
+        if (-not $c.Context.IsSandbox -and [DateTime]::UtcNow -ge $c.PollAt) {
+            $c.PollAt = [DateTime]::UtcNow.AddSeconds(5)
+            Test-GuiLiveStatus $c
+        }
         $line = $null
         while ($c.LogQueue.TryDequeue([ref]$line)) {
             Append-GuiLogLine -Ctrl $c -Line $line
@@ -1626,6 +2156,17 @@ function New-NetFixGuiWindow {
     })
 
     # Header buttons
+    $controls['ModeButton'].Add_Click({
+        $c = ([Windows.Window]::GetWindow($this)).Tag
+        Show-GuiLayout $c (-not $c.Simple)
+        Save-GuiPreference $c
+    })
+    $controls['ThemeButton'].Add_Click({
+        $c = ([Windows.Window]::GetWindow($this)).Tag
+        Show-GuiTheme $c (-not $c.Dark)
+        Save-GuiPreference $c
+    })
+    $controls['TrayButton'].Add_Click({ Hide-GuiToTray ([Windows.Window]::GetWindow($this)).Tag })
     $controls['ElevateButton'].Add_Click({
         $c = ([Windows.Window]::GetWindow($this)).Tag
         Invoke-GuiRestartElevated -Ctrl $c
@@ -1668,7 +2209,7 @@ function New-NetFixGuiWindow {
         $c = ([Windows.Window]::GetWindow($this)).Tag
         if (-not (Test-GuiElevationOrPrompt -Ctrl $c)) { return }
         $selItem = $c.Controls['ProfilesListBox'].SelectedItem
-        $chosenProf = if ($selItem) { [string]$selItem.Name } else { '' }
+        $chosenProf = if ($c.Simple) { '' } elseif ($selItem) { [string]$selItem.Name } else { '' }
         Start-GuiBackgroundTask -Ctrl $c -TaskName 'Install' -BusyMessage 'Установка / обновление службы NetFix...' -AllowCancel:$false -Arguments @{ TargetProfile = $chosenProf } -WorkScript {
             param($ctx, $argMap, $token, $onProgress)
             $tp = [string]$argMap['TargetProfile']
@@ -1748,6 +2289,48 @@ function New-NetFixGuiWindow {
     }
     $controls['BackupButton'].Add_Click($settingsHandler)
     $controls['ImportSettingsButton'].Add_Click($settingsHandler)
+
+    $archiveHandler = {
+        $c = ([Windows.Window]::GetWindow($this)).Tag
+        $list = $c.Controls['ArchiveSelector']
+        $info = $c.Controls['ArchiveStatusText']
+        $argsMap = @{}
+        $task = 'ListArchives'
+        if ($this.Name -eq 'RemoveArchiveButton') {
+            $item = $list.SelectedItem
+            if (-not $item -or -not (Test-GuiElevationOrPrompt $c)) { return }
+            $ask = "Безвозвратно удалить эту старую копию, включая её списки и журнал?`r`n`r`n$($item.Display)"
+            if (-not $c.Context.IsSandbox -and [Windows.MessageBox]::Show($c.Window, $ask, 'Удаление копии NetFix', 'YesNo', 'Warning', 'No') -ne 'Yes') { return }
+            $task = 'DeleteArchive'
+            $argsMap = @{ Id=$item.Id; Stamp=$item.Stamp }
+        }
+        $list.ItemsSource = $null
+        $info.Text = 'Проверка старых копий…'
+        Start-GuiBackgroundTask $c $task $info.Text -AllowCancel:$false -Arguments $argsMap -WorkScript {
+            param($ctx, $argMap)
+            if (-not $ctx.State -or $ctx.State.Phase -ne 'Active') { throw 'Проверьте состояние установки.' }
+            if ($argMap.ContainsKey('Id')) {
+                Remove-InactiveRuns -Context $ctx -OnlyId $argMap.Id -ExpectedStamp $argMap.Stamp -Silent
+                return [pscustomobject]@{ Removed=$true; Items=@() }
+            }
+            return [pscustomobject]@{ Removed=$false; Items=@(Get-NetFixInactiveRun $ctx) }
+        } -OnComplete {
+            param($ctrl, $result)
+            $ctrl.Controls['ArchiveSelector'].ItemsSource = $result.Items
+            $ctrl.Controls['ArchiveStatusText'].Text = if ($result.Removed) { 'Выбранная копия удалена. Чтобы проверить остальные, обновите список.' }
+                elseif ($result.Items.Count) { "Доступно копий для удаления — $($result.Items.Count). Выберите одну из списка." }
+                else { 'Нет старых копий, которые можно безопасно удалить.' }
+        } -OnError {
+            param($ctrl, $message)
+            $ctrl.Controls['ArchiveStatusText'].Text = "Очистка не завершена. $message"
+        }
+    }
+    $controls['ListArchivesButton'].Add_Click($archiveHandler)
+    $controls['RemoveArchiveButton'].Add_Click($archiveHandler)
+    $controls['ArchiveSelector'].Add_SelectionChanged({
+        $c = ([Windows.Window]::GetWindow($this)).Tag
+        $c.Controls['RemoveArchiveButton'].IsEnabled = ($this.IsEnabled -and $null -ne $this.SelectedItem -and -not $c.IsBusy)
+    })
 
     $controls['RecoverNowButton'].Add_Click({
         $c = ([Windows.Window]::GetWindow($this)).Tag
@@ -1854,6 +2437,9 @@ function New-NetFixGuiWindow {
     $controls['CopySummaryButton'].Add_Click({ $c = ([Windows.Window]::GetWindow($this)).Tag; & ($c.Handlers.exportComparison) 'clipboard' $c })
 
     # Tab 3: Profiles, Trial Switch, Autohostlist, User Lists & Discord UDP
+    $controls['ProfilesListBox'].Add_Loaded({
+        if ($this.SelectedItem) { $this.ScrollIntoView($this.SelectedItem) }
+    })
     $controls['ProfilesListBox'].Add_SelectionChanged({
         $c = ([Windows.Window]::GetWindow($this)).Tag
         $sel = $this.SelectedItem
@@ -2103,7 +2689,7 @@ function New-NetFixGuiWindow {
     # Tab 5: Updates & Zapret Drop-In
     $controls['CheckNetFixUpdateButton'].Add_Click({
         $c = ([Windows.Window]::GetWindow($this)).Tag
-        Start-GuiBackgroundTask -Ctrl $c -TaskName 'CheckUpdate' -BusyMessage 'Проверка обновлений NetFix (без VPN)...' -AllowCancel:$true -WorkScript {
+        Start-GuiBackgroundTask -Ctrl $c -TaskName 'CheckUpdate' -BusyMessage 'Проверка обновлений NetFix на GitHub…' -AllowCancel:$true -WorkScript {
             param($ctx, $argMap, $token, $onProgress)
             return (Invoke-NoVpnNetFixUpdate -Context $ctx -CheckOnly -OnProgress $onProgress -CancellationToken $token)
         } -OnComplete {
@@ -2123,7 +2709,7 @@ function New-NetFixGuiWindow {
         $c = ([Windows.Window]::GetWindow($this)).Tag
         $hasActive = ($null -ne $c.Context.State -and $c.Context.State.Phase -eq 'Active')
         if ($hasActive -and -not (Test-GuiElevationOrPrompt -Ctrl $c)) { return }
-        Start-GuiBackgroundTask -Ctrl $c -TaskName 'ApplyNetFixUpdate' -BusyMessage 'Скачивание и проверка обновления без VPN (codeload.github.com)...' -AllowCancel:$true -WorkScript {
+        Start-GuiBackgroundTask -Ctrl $c -TaskName 'ApplyNetFixUpdate' -BusyMessage 'Загрузка и проверка обновления с codeload.github.com…' -AllowCancel:$true -WorkScript {
             param($ctx, $argMap, $token, $onProgress)
             $res = Invoke-NoVpnNetFixUpdate -Context $ctx -OnProgress $onProgress -CancellationToken $token
             if ($res.Mode -eq 'PendingApply' -and $res.PendingUpdateExec) {
@@ -2281,8 +2867,27 @@ function New-NetFixGuiWindow {
         }
     })
 
+    $controls['KeepHistoryCheckBox'].Add_Click({
+        $c = ([Windows.Window]::GetWindow($this)).Tag
+        if ($this.IsChecked) {
+            Sync-GuiHistory $c 'Enable'
+        } elseif ($c.Context.IsSandbox -or [Windows.MessageBox]::Show($c.Window, 'Удалить сохранённую историю с диска и оставить замеры только в этом окне?', 'Сохранение истории', 'YesNo', 'Question', 'No') -eq 'Yes') {
+            Sync-GuiHistory $c 'Disable'
+        } else { $this.IsChecked = $true }
+    })
+    $controls['ClearHistoryButton'].Add_Click({
+        $c = ([Windows.Window]::GetWindow($this)).Tag
+        if ($c.Context.IsSandbox -or [Windows.MessageBox]::Show($c.Window, 'Очистить историю замеров в окне и на диске и выключить её сохранение?', 'Очистка истории', 'YesNo', 'Warning', 'No') -eq 'Yes') {
+            Sync-GuiHistory $c 'Clear'
+        }
+    })
+    Sync-GuiHistory $ctrl 'Open'
     # Initial population
     Refresh-GuiStatus -Ctrl $ctrl
+    try {
+        $ctrl.ServiceStamp = Get-GuiServiceStamp $ctx
+        if (-not $ctx.IsSandbox) { Test-GuiLiveStatus $ctrl }
+    } catch { $ctrl.Controls['LiveText'].Text = 'Статус не подтверждён' }
 
     return $window
 }
@@ -2305,7 +2910,11 @@ function Start-NetFixGui {
 
     $win = New-NetFixGuiWindow -Context $Context
     try {
-        [void]$win.ShowDialog()
+        # Hide завершает модальный ShowDialog. Жизненным циклом управляет только событие Closed.
+        $frame = [Windows.Threading.DispatcherFrame]::new()
+        $win.Add_Closed({ $frame.Continue = $false }.GetNewClosure())
+        $win.Show()
+        if ($frame.Continue) { [Windows.Threading.Dispatcher]::PushFrame($frame) }
     } finally {
         if ($win.Tag -and $win.Tag.PSObject.Methods['Cleanup']) {
             $win.Tag.Cleanup()

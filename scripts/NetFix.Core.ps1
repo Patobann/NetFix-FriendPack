@@ -3,7 +3,7 @@ Set-StrictMode -Version Latest
 
 $script:Utf8 = [Text.UTF8Encoding]::new($false)
 $script:Utf8Bom = [Text.UTF8Encoding]::new($true)
-$script:NetFixDefaultAppVersion = '2.1.7'
+$script:NetFixDefaultAppVersion = '2.2.0'
 $script:NetFixDefaultResolvers = @(
     'https://dns.google/dns-query',
     'https://cloudflare-dns.com/dns-query',
@@ -1661,51 +1661,125 @@ function Test-NetFixRunSnapshot {
     } catch { return $false }
 }
 
-function Remove-InactiveRuns {
-    param(
-        [switch]$Silent,
-        [psobject]$Context = $null
-    )
+function Get-NetFixInactiveRun {
+    param([psobject]$Context = $null, [string]$OnlyId = '')
     $ctx = Resolve-NetFixContext $Context
+    if (-not $ctx.State -or $ctx.State.Phase -ne 'Active') { return }
     $runsDir = Join-Path $ctx.EngineRoot 'runs'
     if (-not [IO.Directory]::Exists($runsDir)) { return }
     Assert-PlainPath $runsDir
-    $activeId = if ($ctx.State -and $ctx.State.Id) { [string]$ctx.State.Id } else { '' }
-    $pendId = if ($ctx.State -and ($ctx.State.PSObject.Properties.Name -contains 'PendingRunId') -and $ctx.State.PendingRunId) { [string]$ctx.State.PendingRunId } else { '' }
-    $savedId = if ($ctx.State -and $ctx.State.PSObject.Properties['CompatBackupId']) { [string]$ctx.State.CompatBackupId } else { '' }
-    $oldRuns = @(Get-ChildItem -LiteralPath $runsDir -Directory -ErrorAction SilentlyContinue | Where-Object {
-        $_.Name -cmatch '^[a-f0-9]{32}$' -and $_.Name -cne $activeId -and $_.Name -cne $pendId -and $_.Name -cne $savedId -and (([IO.File]::GetAttributes($_.FullName) -band [IO.FileAttributes]::ReparsePoint) -eq 0) -and
-        (Test-NetFixRunSnapshot $_.FullName)
-    })
-    if (-not $oldRuns.Count) { return }
-    $wd = Get-WinDivertInfo -Context $ctx
-    $wdFile = if ($wd -and $wd.FilePath) { $wd.FilePath } else { '' }
-    $totalBytes = 0L
-    foreach ($d in $oldRuns) {
-        foreach ($file in (Get-ChildItem -LiteralPath $d.FullName -Recurse -File -ErrorAction SilentlyContinue)) {
-            $totalBytes += $file.Length
+    # Просмотр и удаление используют одно правило. Чужая либо недоступная служба блокирует очистку.
+    if (-not (Assert-Owned -Context $ctx)) { throw 'Не удалось подтвердить службу NetFix. Очистка пропущена.' }
+    $protected = @()
+    $states = @($ctx.State)
+    $prev = $ctx.StatePath + '.prev'
+    Assert-PlainPath $prev
+    if ([IO.File]::Exists($prev)) {
+        if ((Get-Item -LiteralPath $prev).Length -gt 2MB) { throw 'Очистка пропущена. Проверьте state.json.prev.' }
+        $prior = [IO.File]::ReadAllText($prev, $script:Utf8) | ConvertFrom-Json -ErrorAction Stop
+        if ($prior.Format -cne 'NetFix-2.1' -or $prior.Id -cnotmatch '^[a-f0-9]{32}\z') { throw 'Очистка пропущена. Проверьте state.json.prev.' }
+        # После явного Confirm-ZapretEngine в .prev ещё записана уже завершённая проба.
+        # Защищаем отдельную резервную копию, но не удерживаем старый движок этой пробы.
+        $confirmed = $prior.Phase -ceq 'Updating' -and $prior.PSObject.Properties['EngineRollback'] -and
+            $prior.EngineRollback -and $prior.EngineRollback.PreviousRunId -ceq $prior.Id -and
+            $prior.PendingRunId -ceq $ctx.State.Id
+        if (-not $confirmed) { $states += $prior }
+        elseif ($prior.PSObject.Properties['CompatBackupId']) { $protected += [string]$prior.CompatBackupId }
+    }
+    foreach ($s in $states) {
+        foreach ($key in @('Id','PendingRunId','CompatBackupId')) {
+            if ($s.PSObject.Properties[$key]) { $protected += [string]$s.$key }
         }
     }
-    $mb = [Math]::Round($totalBytes / 1MB, 1)
-    if (-not $Silent -and -not (Ask "Найдено $($oldRuns.Count) старых неактивных папок в runs\ (~$mb МБ). Удалить их для освобождения места?" $ctx)) { return }
-    $removed = 0
-    foreach ($d in $oldRuns) {
-        if ($wdFile) {
-            try {
-                $dPrefix = ([IO.Path]::GetFullPath($d.FullName).TrimEnd('\') + '\')
-                $wdFull = [IO.Path]::GetFullPath($wdFile)
-                if ($wdFull.StartsWith($dPrefix, [StringComparison]::OrdinalIgnoreCase)) {
-                    Say "Папка $($d.Name) пропущена: из неё сейчас загружен драйвер WinDivert ($wdFile)." WARN $ctx
+    $pinned = @()
+    if ($ctx.State.Previous) { $pinned += [IO.Path]::GetFullPath($ctx.State.Previous.Exe) }
+    $wd = Get-WinDivertInfo -Context $ctx
+    if ($wd) {
+        if (-not $wd.FilePath -or $wd.FilePath -notmatch '^[a-z]:\\') {
+            throw 'Путь драйвера WinDivert не подтверждён. Очистка пропущена.'
+        }
+        $pinned += [IO.Path]::GetFullPath($wd.FilePath)
+    }
+
+    foreach ($d in (Get-ChildItem -LiteralPath $runsDir -Directory -ErrorAction Stop | Sort-Object LastWriteTimeUtc -Descending)) {
+        if ($d.Name -cnotmatch '^[a-f0-9]{32}\z' -or ($OnlyId -and $d.Name -cne $OnlyId) -or
+            $d.Name -in $protected -or ($d.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+        $prefix = $d.FullName + '\'
+        if ($pinned | Where-Object { $_.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) }) { continue }
+        if (-not (Test-NetFixRunSnapshot $d.FullName)) { continue }
+        try {
+            $manifest = Get-RunFileManifest -Context $ctx -RunDir $d.FullName
+            $extra = @('before.json','active.args','active.conf','engine-manifest.json','netfix.log','lists\autohostlist.txt','lists\autohostlist-debug.log')
+            $known = $true
+            $size = 0L
+            $stamp = [Text.StringBuilder]::new()
+            [void]$stamp.AppendLine("$($ctx.State.Id) $($d.Name) $($d.CreationTimeUtc.Ticks)")
+            foreach ($item in (Get-ChildItem -LiteralPath $d.FullName -Recurse -Force -ErrorAction Stop | Sort-Object FullName)) {
+                $rel = $item.FullName.Substring($prefix.Length)
+                if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { $known = $false; break }
+                if ($item.PSIsContainer) {
+                    if ($rel -notin @('bin','lists','lua','profiles') -and -not ($manifest.Keys | Where-Object { $_.StartsWith($rel + '\', [StringComparison]::OrdinalIgnoreCase) })) {
+                        $known = $false; break
+                    }
                     continue
                 }
-            } catch { continue }
-        }
+                $name = $rel -replace '\.prev\z',''
+                if ($name -notin $extra -and -not $manifest.Contains($name)) { $known = $false; break }
+                $size += $item.Length
+                [void]$stamp.AppendLine("$rel $($item.Length) $($item.LastWriteTimeUtc.Ticks)")
+            }
+            if (-not $known) { continue }
+            [pscustomobject]@{
+                Id      = $d.Name
+                Bytes   = $size
+                Stamp   = Get-NetFixBytesHash ([Text.Encoding]::UTF8.GetBytes($stamp.ToString()))
+                Display = '{0:dd.MM.yyyy HH:mm}  •  {1:N1} МБ  •  {2}' -f $d.LastWriteTime, ($size / 1MB), $d.Name
+            }
+        } catch { continue } # Незнакомые и недоступные файлы оставляем на месте.
+    }
+}
+
+function Remove-InactiveRuns {
+    param(
+        [switch]$Silent,
+        [psobject]$Context = $null,
+        [string]$OnlyId = '',
+        [string]$ExpectedStamp = ''
+    )
+    $ctx = Resolve-NetFixContext $Context
+    $single = $PSBoundParameters.ContainsKey('OnlyId') -or $PSBoundParameters.ContainsKey('ExpectedStamp')
+    if ($single -and ($OnlyId -cnotmatch '^[a-f0-9]{32}\z' -or $ExpectedStamp -cnotmatch '^[a-f0-9]{64}\z')) {
+        throw 'Повторно выберите снимок для удаления.'
+    }
+    try { $oldRuns = @(Get-NetFixInactiveRun -Context $ctx -OnlyId $OnlyId) }
+    catch {
+        if ($single) { throw }
+        Say "Очистка пропущена. $($_.Exception.Message)" WARN $ctx
+        return
+    }
+    if ($single -and ($oldRuns.Count -ne 1 -or $oldRuns[0].Stamp -cne $ExpectedStamp)) {
+        throw 'Снимок изменён или используется. Обновите список. Ничего не удалено.'
+    }
+    if (-not $oldRuns.Count) { return }
+    $mb = [Math]::Round(($oldRuns | Measure-Object Bytes -Sum).Sum / 1MB, 1)
+    if (-not $Silent -and -not (Ask "Найдено $($oldRuns.Count) старых неактивных папок в runs\ (~$mb МБ). Удалить их для освобождения места?" $ctx)) { return }
+    $removed = 0
+    foreach ($run in $oldRuns) {
         try {
-            Assert-NetFixPlainTree $d.FullName
-            Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction Stop
+            # При долгом диалоге или пакетной очистке проверяем выбор ещё раз.
+            if (-not $Silent -or $oldRuns.Count -gt 1) {
+                $fresh = Get-NetFixInactiveRun -Context $ctx -OnlyId $run.Id
+                if (-not $fresh -or $fresh.Stamp -cne $run.Stamp) { throw 'Снимок изменился или используется.' }
+            }
+            $root = [IO.Path]::GetFullPath((Join-Path $ctx.EngineRoot 'runs'))
+            $path = [IO.Path]::GetFullPath((Join-Path $root $run.Id))
+            if ([IO.Path]::GetDirectoryName($path) -ine $root -or $run.Id -cnotmatch '^[a-f0-9]{32}\z') { throw 'Неверный путь снимка.' }
+            Assert-NetFixPlainTree $path
+            Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction Stop
             $removed++
         } catch {
-            Say "Не удалось удалить $($d.Name): $($_.Exception.Message)" WARN $ctx
+            if ($single) { throw }
+            Say "Не удалось удалить $($run.Id): $($_.Exception.Message)" WARN $ctx
         }
     }
     if ($removed -gt 0 -or -not $Silent) {
@@ -3921,6 +3995,12 @@ function Get-ActiveDiscordUdpTemplate {
     return $null
 }
 
+function Test-NetFixDiscordTemplateInUse {
+    param([psobject]$Context)
+    $ctx = Resolve-NetFixContext $Context
+    return (Get-ProfileText -Name $ctx.State.Profile -Context $ctx) -match '\bACTIVE_DISCORD(?:_UDP\.bin)?\b'
+}
+
 function Set-DiscordUdpTemplate {
     param(
         [string]$TemplateKey = '',
@@ -3959,7 +4039,7 @@ function Set-DiscordUdpTemplate {
     $srcPath = Join-Path $ctx.RunDir $chosen.Key
     Assert-PlainPath $srcPath
     Test-NetFixFileHash -Path $srcPath -Expected $targetHash
-    $inUse = (Get-ProfileText -Name $ctx.State.Profile -Context $ctx) -match '\bACTIVE_DISCORD(?:_UDP\.bin)?\b'
+    $inUse = Test-NetFixDiscordTemplateInUse $ctx
     $action = if ($inUse) { 'Сменить шаблон и перезапустить службу' } else { 'Сохранить шаблон для других профилей без перезапуска' }
     if (-not $NoConfirm -and -not (Ask "$action ($($chosen.Label))?" $ctx)) { return }
     $confirm = $null
@@ -4047,8 +4127,14 @@ function Get-NetFixStatus {
         'Incomplete'
     } elseif ($svc.Status -eq 'Running') {
         'Running'
-    } else {
+    } elseif ($svc.Status -eq 'Stopped') {
         'Stopped'
+    } elseif ($svc.Status -eq 'Paused') {
+        'Paused'
+    } elseif ($svc.Status -in @('StartPending','StopPending','PausePending','ContinuePending')) {
+        'Changing'
+    } else {
+        'Incomplete'
     }
 
     $installed = $state -and $phase -ne 'Restored'

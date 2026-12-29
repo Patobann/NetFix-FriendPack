@@ -17,7 +17,7 @@ try {
     [Console]::InputEncoding = $utf8Console
 } catch {}
 
-$script:AppVersion='2.1.7'
+$script:AppVersion='2.2.0'
 $script:Base = Split-Path -Parent $PSScriptRoot
 $script:Self = $PSCommandPath
 $script:Root = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'NetFix FriendPack 2'
