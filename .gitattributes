@@ -4,9 +4,10 @@ payload/** -text
 *.dll binary
 *.sys binary
 *.exe binary
-*.bat -text
-*.ps1 -text
-SHA256SUMS.txt -text
-README.txt -text
-LICENSE.txt -text
-UPDATE-REPO.txt -text
+*.bat -text whitespace=cr-at-eol
+*.ps1 -text whitespace=cr-at-eol
+SHA256SUMS.txt -text whitespace=cr-at-eol
+README.txt -text whitespace=cr-at-eol
+LICENSE.txt -text whitespace=cr-at-eol
+UPDATE-REPO.txt -text whitespace=cr-at-eol
+PILOT-RU.md -text whitespace=cr-at-eol

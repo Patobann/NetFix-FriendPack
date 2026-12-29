@@ -1,6 +1,6 @@
 @echo off
 setlocal DisableDelayedExpansion
-title NetFix FriendPack 2.1.3 - Install
+title NetFix FriendPack 2.1.6 - Install
 set "BASE=%~dp0"
 if exist "%SystemRoot%" (cd /d "%SystemRoot%")
 set "ps=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"

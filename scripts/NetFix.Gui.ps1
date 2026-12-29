@@ -1,0 +1,2188 @@
+﻿#requires -Version 5.1
+
+$script:GuiModuleDir = $PSScriptRoot
+
+function Get-GuiProp {
+    param($Obj, [string]$Name, $Default = $null)
+    if ($null -eq $Obj) { return $Default }
+    if ($Obj -is [System.Collections.IDictionary]) {
+        if ($Obj.Contains($Name)) { return $Obj[$Name] }
+        return $Default
+    }
+    $p = $Obj.PSObject.Properties[$Name]
+    if ($null -ne $p) { return $p.Value }
+    return $Default
+}
+
+function Ensure-GuiDependencies {
+    $corePath = Join-Path $script:GuiModuleDir 'NetFix.Core.ps1'
+    $diagPath = Join-Path $script:GuiModuleDir 'NetFix.Diagnostics.ps1'
+    $updPath = Join-Path $script:GuiModuleDir 'NetFix.Updater.ps1'
+    if (-not (Get-Command Resolve-NetFixContext -ErrorAction SilentlyContinue) -and [IO.File]::Exists($corePath)) {
+        . $corePath
+    }
+    if (-not (Get-Command Invoke-BatchDiagnostics -ErrorAction SilentlyContinue) -and [IO.File]::Exists($diagPath)) {
+        . $diagPath
+    }
+    if (-not (Get-Command Invoke-NoVpnNetFixUpdate -ErrorAction SilentlyContinue) -and [IO.File]::Exists($updPath)) {
+        . $updPath
+    }
+}
+
+function Append-GuiLogLine {
+    param(
+        [Parameter(Mandatory = $true)]$Ctrl,
+        [string]$Line
+    )
+    if ([string]::IsNullOrWhiteSpace($Line)) { return }
+    $Ctrl.LogLines.Add($Line)
+    $trimmed = $Ctrl.LogLines.Count -gt 3000
+    if ($trimmed) {
+        $Ctrl.LogLines.RemoveRange(0, 500)
+    }
+    $tb = $Ctrl.Controls['LogTextBox']
+    if ($null -ne $tb) {
+        if ($trimmed) { $tb.Text = ($Ctrl.LogLines -join [Environment]::NewLine) + [Environment]::NewLine }
+        else { $tb.AppendText($Line + [Environment]::NewLine) }
+        $tb.ScrollToEnd()
+    }
+}
+
+function Set-GuiBusyState {
+    param(
+        [Parameter(Mandatory = $true)]$Ctrl,
+        [bool]$Busy,
+        [string]$StatusText = '',
+        [bool]$AllowCancel = $true
+    )
+    $Ctrl.IsBusy = $Busy
+    $mutatingNames = @(
+        'RefreshStatusButton', 'InstallButton', 'StartServiceButton', 'StopServiceButton', 'RepairButton', 'UndoButton',
+        'RunBatchDiagButton', 'CompareSnapshotsButton',
+        'TrialSwitchButton', 'QuickSwitchButton', 'AutoHostlistToggleButton', 'ClearAutoHostlistButton',
+        'MoveToExcludeButton', 'AddToGeneralButton', 'SaveUserListButton', 'ApplyDiscordTemplateButton',
+        'CheckDohResolversButton', 'ApplyChromeDohButton', 'ApplyFirefoxDohButton',
+        'UndoChromeDohButton', 'UndoFirefoxDohButton', 'UndoAllDohButton',
+        'CheckNetFixUpdateButton', 'UpdateNetFixButton', 'DownloadFlowsealButton',
+        'DropInNetFixReleaseButton', 'DropInFlowsealReleaseButton', 'BrowseZapretFolderButton',
+        'BrowseZapretZipButton', 'TestAndSwitchZapretButton', 'ElevateButton', 'UserListSelectorCombo', 'UserListEditorTextBox', 'ProfilesListBox', 'ReloadListButton'
+    )
+    $pendingProfile = [bool]$Ctrl.PendingTrialProfile
+    $pendingZapret = [bool]$Ctrl.PendingZapretTrial
+    $lockMutations = ($Busy -or $pendingProfile -or $pendingZapret)
+
+    foreach ($name in $mutatingNames) {
+        $btn = $Ctrl.Controls[$name]
+        if ($null -ne $btn) {
+            if ($name -eq 'RefreshStatusButton') {
+                $btn.IsEnabled = (-not $Busy)
+            } else {
+                $btn.IsEnabled = (-not $lockMutations)
+            }
+        }
+    }
+
+    $st = $Ctrl.LastStatus
+    if ($st -and -not $lockMutations) {
+        $active = ($st.Phase -eq 'Active' -and -not $st.Error)
+        $running = $active -and $st.ServiceStatus -eq 'Running'
+        $Ctrl.Controls['StartServiceButton'].IsEnabled = ($active -and $st.ServiceStatus -eq 'Stopped')
+        $Ctrl.Controls['StopServiceButton'].IsEnabled = $running
+        $Ctrl.Controls['UndoButton'].IsEnabled = $st.Phase -notin @('NotInstalled','Restored')
+        $Ctrl.Controls['RepairButton'].IsEnabled = $st.Phase -notin @('NotInstalled','Restored')
+        foreach ($name in @('TrialSwitchButton','QuickSwitchButton','ApplyDiscordTemplateButton','AutoHostlistToggleButton')) {
+            $Ctrl.Controls[$name].IsEnabled = $running
+        }
+        foreach ($name in @('MoveToExcludeButton','AddToGeneralButton','ClearAutoHostlistButton','ApplyChromeDohButton','ApplyFirefoxDohButton',
+            'UndoChromeDohButton','UndoFirefoxDohButton','UndoAllDohButton')) { $Ctrl.Controls[$name].IsEnabled = $active }
+        $Ctrl.Controls['SaveUserListButton'].IsEnabled = ($active -and -not $Ctrl.Controls['UserListEditorTextBox'].IsReadOnly)
+        if ($st.Profile -in @('VPN-Safe','Discord-LAN')) { $Ctrl.Controls['AutoHostlistToggleButton'].IsEnabled = $false }
+    }
+    if ($Ctrl.Context.Offline) {
+        foreach ($name in @('RunBatchDiagButton','TrialSwitchButton','CheckDohResolversButton','ApplyChromeDohButton','ApplyFirefoxDohButton',
+            'CheckNetFixUpdateButton','UpdateNetFixButton','DownloadFlowsealButton','DropInNetFixReleaseButton','DropInFlowsealReleaseButton','TestAndSwitchZapretButton')) {
+            $Ctrl.Controls[$name].IsEnabled = $false
+        }
+    }
+
+    $confirmProfBtn = $Ctrl.Controls['ConfirmTrialProfileButton']
+    $rollbackProfBtn = $Ctrl.Controls['RollbackTrialProfileButton']
+    if ($null -ne $confirmProfBtn) { $confirmProfBtn.IsEnabled = (-not $Busy -and $pendingProfile) }
+    if ($null -ne $rollbackProfBtn) { $rollbackProfBtn.IsEnabled = (-not $Busy -and $pendingProfile) }
+
+    $confirmZapBtn = $Ctrl.Controls['ConfirmZapretButton']
+    $rollbackZapBtn = $Ctrl.Controls['RollbackZapretButton']
+    if ($null -ne $confirmZapBtn) { $confirmZapBtn.IsEnabled = (-not $Busy -and $pendingZapret) }
+    if ($null -ne $rollbackZapBtn) { $rollbackZapBtn.IsEnabled = (-not $Busy -and $pendingZapret) }
+
+    $hdrCancel = $Ctrl.Controls['HeaderCancelButton']
+    $diagCancel = $Ctrl.Controls['CancelDiagButton']
+    if ($null -ne $hdrCancel) { $hdrCancel.IsEnabled = ($Busy -and $AllowCancel) }
+    if ($null -ne $diagCancel) { $diagCancel.IsEnabled = ($Busy -and $AllowCancel) }
+
+    $pb = $Ctrl.Controls['OperationProgressBar']
+    if ($null -ne $pb) {
+        $pb.IsIndeterminate = $Busy
+        if (-not $Busy) { $pb.Value = 0 }
+    }
+    $st = $Ctrl.Controls['OperationStatusText']
+    if ($null -ne $st) {
+        if ($StatusText) {
+            $st.Text = $StatusText
+        } elseif (-not $Busy) {
+            if ($pendingZapret) {
+                $st.Text = 'Ожидается решение по новому zapret: оставить или откатить'
+            } elseif ($pendingProfile) {
+                $st.Text = 'Ожидается решение по пробному профилю: оставить или откатить'
+            } else {
+                $st.Text = 'Готово'
+            }
+        }
+    }
+}
+
+function Test-GuiElevationOrPrompt {
+    param([Parameter(Mandatory = $true)]$Ctrl)
+    $ctx = $Ctrl.Context
+    if ([bool](Get-GuiProp $ctx 'IsSandbox' $false)) {
+        return $true
+    }
+    if (Test-NetFixIsElevated) {
+        return $true
+    }
+    $res = [Windows.MessageBox]::Show(
+        $Ctrl.Window,
+        "Для изменения системной службы, профилей, списков или DNS-политик требуются права администратора.`r`n`r`nПерезапустить графический интерфейс от имени администратора?",
+        'Требуются права администратора',
+        [Windows.MessageBoxButton]::YesNo,
+        [Windows.MessageBoxImage]::Question
+    )
+    if ($res -eq [Windows.MessageBoxResult]::Yes) {
+        Invoke-GuiRestartElevated -Ctrl $Ctrl
+    }
+    return $false
+}
+
+function Invoke-GuiRestartElevated {
+    param([Parameter(Mandatory = $true)]$Ctrl)
+    $ctx = $Ctrl.Context
+    if ([bool](Get-GuiProp $ctx 'IsSandbox' $false)) {
+        Append-GuiLogLine -Ctrl $Ctrl -Line '[INFO] Песочница: перезапуск UAC не требуется.'
+        return
+    }
+    $psExe = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
+    $entryScript = Join-Path $script:GuiModuleDir 'NetFix.ps1'
+    $argsStr = '-NoLogo -NoProfile -STA -ExecutionPolicy Bypass -File "' + $entryScript + '" -Action Gui'
+    if ($ctx.Offline) { $argsStr += ' -Offline' }
+    try {
+        [void](Start-Process -FilePath $psExe -ArgumentList $argsStr -Verb RunAs -PassThru)
+        $Ctrl.Window.Close()
+    } catch {
+        [Windows.MessageBox]::Show(
+            $Ctrl.Window,
+            "Не удалось выполнить повышение прав: $($_.Exception.Message)",
+            'UAC отменён',
+            [Windows.MessageBoxButton]::OK,
+            [Windows.MessageBoxImage]::Warning
+        ) | Out-Null
+    }
+}
+
+function Start-GuiBackgroundTask {
+    param(
+        [Parameter(Mandatory = $true)]$Ctrl,
+        [Parameter(Mandatory = $true)][string]$TaskName,
+        [Parameter(Mandatory = $true)][string]$BusyMessage,
+        [Parameter(Mandatory = $true)][scriptblock]$WorkScript,
+        [hashtable]$Arguments = @{},
+        [scriptblock]$OnComplete = $null,
+        [scriptblock]$OnError = $null,
+        [bool]$AllowCancel = $true
+    )
+
+    if ($Ctrl.IsBusy -or $null -ne $Ctrl.ActiveWorker) {
+        [Windows.MessageBox]::Show($Ctrl.Window, 'Дождитесь завершения текущей операции.', 'Операция выполняется', [Windows.MessageBoxButton]::OK, [Windows.MessageBoxImage]::Information) | Out-Null
+        return
+    }
+
+    $cts = [Threading.CancellationTokenSource]::new()
+    $rs = $null
+    $ps = $null
+    try {
+        $rs = [RunspaceFactory]::CreateRunspace()
+        $rs.ApartmentState = [Threading.ApartmentState]::STA
+        $rs.Open()
+        $ps = [PowerShell]::Create()
+        $ps.Runspace = $rs
+
+        $runnerWrapper = {
+            param($ctx, $scriptDir, $logQueue, $eventQueue, $token, $taskName, $workCode, $argMap)
+            $ErrorActionPreference = 'Stop'
+            $origSink = $ctx.LogSink
+            $origPrompt = $ctx.InteractivePrompter
+            $gate = $null
+            try {
+                . (Join-Path $scriptDir 'NetFix.Core.ps1')
+                . (Join-Path $scriptDir 'NetFix.Diagnostics.ps1')
+                . (Join-Path $scriptDir 'NetFix.Updater.ps1')
+                [void](Set-NetFixContext $ctx)
+                if (-not $ctx.IsSandbox) { $ctx.InteractivePrompter = New-NetFixDialogPrompter }
+                $localQueue = $logQueue
+                $ctx.LogSink = {
+                    param($line)
+                    $localQueue.Enqueue([string]$line)
+                }.GetNewClosure()
+
+                $onProgress = {
+                    param($progObj)
+                    $eventQueue.Enqueue([pscustomobject]@{
+                        Type = 'Progress'
+                        Task = $taskName
+                        Data = $progObj
+                    })
+                }.GetNewClosure()
+
+                $token.ThrowIfCancellationRequested()
+                if ($taskName -notin @('BatchDiag','CheckDoh','CheckUpdate','FlowsealDl')) {
+                    if (-not $ctx.IsSandbox) {
+                        Test-System
+                        if ($taskName -eq 'Install') { Test-Extracted -Context $ctx; Assert-PlainPath $ctx.BaseDir }
+                    }
+                    $gate = Enter-NetFixConfiguration -Context $ctx
+                    if ($taskName -notin @('Install','Repair','Undo','ApplyNetFixUpdate')) {
+                        Assert-ScriptMatchesInstalledVersion -ActionLabel 'GUI' -Context $ctx
+                    }
+                    $noInstall = (-not $ctx.State -or $ctx.State.Phase -eq 'Restored')
+                    $stageOnly = $noInstall -and $taskName -in @('ApplyNetFixUpdate','ZapretDropIn')
+                    if (-not $stageOnly -and -not $ctx.IsSandbox -and -not (Test-NetFixIsElevated)) {
+                        throw 'Для этого действия запустите GUI от имени администратора.'
+                    }
+                    if ($ctx.State -and $ctx.State.Phase -notin @('Active','Restored') -and
+                        $taskName -notin @('Undo','Repair','ConfirmProfile','RollbackProfile','ConfirmZapret','RollbackZapret')) {
+                        throw 'Сначала завершите предыдущую операцию или выполните восстановление.'
+                    }
+                    if ($taskName -eq 'ApplyNetFixUpdate' -and -not $ctx.IsSandbox) {
+                        # Применение запускает отдельный процесс. Он сам получает блокировку и заново читает журнал.
+                        Exit-NetFixConfiguration $gate
+                        $gate = $null
+                    }
+                }
+                $workSb = [scriptblock]::Create($workCode)
+                $res = & $workSb $ctx $argMap $token $onProgress
+                $eventQueue.Enqueue([pscustomobject]@{
+                    Type   = 'Completed'
+                    Task   = $taskName
+                    Result = $res
+                })
+            } catch [OperationCanceledException] {
+                $eventQueue.Enqueue([pscustomobject]@{
+                    Type    = 'Cancelled'
+                    Task    = $taskName
+                    Message = $_.Exception.Message
+                })
+            } catch {
+                $msg = if ($_.Exception) { $_.Exception.Message } else { $_.ToString() }
+                $eventQueue.Enqueue([pscustomobject]@{
+                    Type    = 'Error'
+                    Task    = $taskName
+                    Message = $msg
+                })
+            } finally {
+                $ctx.InteractivePrompter = $origPrompt
+                $ctx.LogSink = $origSink
+                if ($gate) { Exit-NetFixConfiguration $gate }
+            }
+        }
+
+        $Arguments['ExpectedTrialId'] = $Ctrl.ProfileTrialId
+        $Arguments['ExpectedRunId'] = $Ctrl.EngineTrialId
+        $null = $ps.AddScript($runnerWrapper.ToString()).
+            AddArgument($Ctrl.Context).
+            AddArgument($script:GuiModuleDir).
+            AddArgument($Ctrl.LogQueue).
+            AddArgument($Ctrl.EventQueue).
+            AddArgument($cts.Token).
+            AddArgument($TaskName).
+            AddArgument($WorkScript.ToString()).
+            AddArgument($Arguments)
+
+        $ar = $ps.BeginInvoke()
+    } catch {
+        if ($ps) { $ps.Dispose() }
+        if ($rs) { $rs.Dispose() }
+        $cts.Dispose()
+        Append-GuiLogLine $Ctrl "[FAIL] Ошибка запуска: $($_.Exception.Message)"
+        Set-GuiBusyState $Ctrl $false 'Ошибка запуска. Подробности в журнале.'
+        return
+    }
+    $Ctrl.ActiveWorker = [pscustomobject]@{
+        TaskName   = $TaskName
+        AllowCancel = $AllowCancel
+        Ps         = $ps
+        Rs         = $rs
+        Ar         = $ar
+        Cts        = $cts
+        OnComplete = $OnComplete
+        OnError    = $OnError
+    }
+    Set-GuiBusyState -Ctrl $Ctrl -Busy $true -StatusText $BusyMessage -AllowCancel $AllowCancel
+}
+
+function Stop-GuiActiveWorker {
+    param(
+        [Parameter(Mandatory = $true)]$Ctrl,
+        [bool]$Wait = $false
+    )
+    $w = $Ctrl.ActiveWorker
+    if ($null -eq $w) { return }
+    try { if ($w.Cts) { $w.Cts.Cancel() } } catch {}
+    if ($Wait -and $w.Ar) {
+        try { $null = $w.Ar.AsyncWaitHandle.WaitOne(1500) } catch {}
+    }
+    try { if ($w.Ps) { $w.Ps.Stop() } } catch {}
+    try { if ($w.Ps) { $w.Ps.Dispose() } } catch {}
+    try { if ($w.Rs) { $w.Rs.Close(); $w.Rs.Dispose() } } catch {}
+    try { if ($w.Cts) { $w.Cts.Dispose() } } catch {}
+    $Ctrl.ActiveWorker = $null
+}
+
+function Refresh-GuiSnapshots {
+    param([Parameter(Mandatory = $true)]$Ctrl)
+    $ctx = $Ctrl.Context
+    $hist = @(Get-GuiProp $ctx 'DiagnosticsHistory' @())
+
+    $selA = $Ctrl.Controls['SnapshotASelector']
+    $selB = $Ctrl.Controls['SnapshotBSelector']
+    if ($null -eq $selA -or $null -eq $selB) { return }
+
+    $prevAId = if ($selA.SelectedItem) { [string](Get-GuiProp $selA.SelectedItem 'RunId' '') } else { '' }
+    $prevBId = if ($selB.SelectedItem) { [string](Get-GuiProp $selB.SelectedItem 'RunId' '') } else { '' }
+
+    $items = [Collections.Generic.List[psobject]]::new()
+    for ($i = 0; $i -lt $hist.Count; $i++) {
+        $s = $hist[$i]
+        $rid = [string](Get-GuiProp $s 'RunId' ($i + 1))
+        $prof = [string](Get-GuiProp $s 'Profile' '')
+        $ver = [string](Get-GuiProp $s 'EngineVersion' '')
+        $ts = [string](Get-GuiProp $s 'Timestamp' '')
+        $sum = Get-GuiProp $s 'Summary' $null
+        $passed = if ($sum) { [int](Get-GuiProp $sum 'PassedCount' 0) } else { 0 }
+        $total = if ($sum) { [int](Get-GuiProp $sum 'TotalCount' 0) } else { 0 }
+        $disp = "#$($i + 1) [$rid] $prof (v$ver) — $passed/$total OK — $ts"
+        $items.Add([pscustomobject]@{
+            RunId       = $rid
+            DisplayText = $disp
+            Snapshot    = $s
+        })
+    }
+
+    $arr = $items.ToArray()
+    $selA.ItemsSource = $arr
+    $selB.ItemsSource = $arr
+
+    if ($arr.Count -gt 0) {
+        $idxA = -1; $idxB = -1
+        for ($i = 0; $i -lt $arr.Count; $i++) {
+            if ($prevAId -and $arr[$i].RunId -eq $prevAId) { $idxA = $i }
+            if ($prevBId -and $arr[$i].RunId -eq $prevBId) { $idxB = $i }
+        }
+        if ($idxA -lt 0) { $idxA = if ($arr.Count -ge 2) { $arr.Count - 2 } else { 0 } }
+        if ($idxB -lt 0) { $idxB = $arr.Count - 1 }
+        $selA.SelectedIndex = $idxA
+        $selB.SelectedIndex = $idxB
+    }
+}
+
+function Show-GuiComparison {
+    param(
+        [Parameter(Mandatory = $true)]$Ctrl,
+        [Parameter(Mandatory = $true)]$Comparison,
+        [string]$GridName = 'ComparisonGrid',
+        [string]$SummaryName = 'ComparisonSummaryText'
+    )
+    $Ctrl.LastComparison = $Comparison
+    $grid = $Ctrl.Controls[$GridName]
+    if ($null -ne $grid) {
+        $grid.ItemsSource = @(Get-GuiProp $Comparison 'Items' @())
+    }
+    $sumTb = $Ctrl.Controls[$SummaryName]
+    $sum = Get-GuiProp $Comparison 'Summary' $null
+    if ($null -ne $sumTb -and $null -ne $sum) {
+        $sumTb.Text = "Сравнение: всего $($sum.Total) | Восстановление: $($sum.RecoveredCount) | Улучшение: $($sum.ImprovedCount) | Без изменений: $($sum.UnchangedCount) | Ухудшение: $($sum.DegradedCount) | Отказы: $($sum.FailedCount) | Без пары: $($sum.UnpairedCount)"
+    }
+}
+
+function Save-GuiListDraft {
+    param($Ctrl)
+    $name = $Ctrl.EditorFile
+    if (-not $name) { return }
+    $editor = $Ctrl.Controls['UserListEditorTextBox']
+    if ($editor.IsReadOnly) { return }
+    if ($editor.Text -cne $Ctrl.EditorOriginal) {
+        $Ctrl.ListDrafts[$name] = @{ Text=$editor.Text; Original=$Ctrl.EditorOriginal; Hash=$Ctrl.EditorHash }
+    } else { $Ctrl.ListDrafts.Remove($name) }
+}
+
+function Refresh-GuiUserListEditor {
+    param([Parameter(Mandatory = $true)]$Ctrl)
+    $combo = $Ctrl.Controls['UserListSelectorCombo']
+    $ed = $Ctrl.Controls['UserListEditorTextBox']
+    $saveBtn = $Ctrl.Controls['SaveUserListButton']
+    $warnTb = $Ctrl.Controls['ListOverlapWarningText']
+    if ($null -eq $combo -or $null -eq $ed) { return }
+    $sel = $combo.SelectedItem
+    if ($null -eq $sel) { return }
+    $fileName = [string](Get-GuiProp $sel 'FileName' '')
+    $isReadOnly = [bool](Get-GuiProp $sel 'ReadOnly' $false)
+    if (-not $fileName) { return }
+
+    Save-GuiListDraft $Ctrl
+    $Ctrl.EditorFile = ''
+    $saveBtn.IsEnabled = $false
+    $ed.IsReadOnly = $true
+    $active = $Ctrl.Context.State -and $Ctrl.Context.State.Phase -eq 'Active' -and $Ctrl.Context.RunDir
+    $hash = ''
+    try {
+        $used = -not $active -or $isReadOnly -or (Test-NetFixListInUse $fileName $Ctrl.Context)
+        if ($active -and -not $isReadOnly) {
+            $path = Join-Path $Ctrl.Context.RunDir "lists\$fileName"
+            Assert-PlainPath $path
+            $hash = Get-FileSha256 $path
+        }
+        $lines = @(Read-UserList -ListFileName $fileName -IncludeComments -Context $Ctrl.Context)
+        $text = $lines -join [Environment]::NewLine
+    } catch {
+        if ($Ctrl.ListDrafts.ContainsKey($fileName)) { $ed.Text = $Ctrl.ListDrafts[$fileName].Text } else { $ed.Text = '' }
+        $warnTb.Text = "Не удалось прочитать $($fileName). $($_.Exception.Message)"
+        return
+    }
+    $Ctrl.EditorFile = $fileName
+    $Ctrl.EditorHash = $hash
+    $Ctrl.EditorOriginal = $text
+    $warnTb.Text = ''
+    if ($Ctrl.ListDrafts.ContainsKey($fileName)) {
+        $draft = $Ctrl.ListDrafts[$fileName]
+        $ed.Text = $draft.Text
+        $Ctrl.EditorOriginal = $draft.Original
+        $Ctrl.EditorHash = $draft.Hash
+        $warnTb.Text = 'Черновик не сохранён.'
+        if ($draft.Hash -ne $hash) {
+            $warnTb.Text = 'Файл на диске изменился. Скопируйте черновик и нажмите «Перечитать».'
+            return
+        }
+    } else {
+        $ed.Text = $text
+        if ($isReadOnly) { $warnTb.Text = "Системный список $fileName открыт только для чтения." }
+        elseif (-not $active) { $warnTb.Text = 'Редактирование доступно после установки.' }
+        elseif (-not $used) { $warnTb.Text = "Профиль $($Ctrl.Context.State.Profile) не использует этот список. Изменения можно сохранить для других профилей." }
+    }
+    $canEdit = $Ctrl.Context.IsSandbox -or $Ctrl.LastStatus.IsElevated
+    $ed.IsReadOnly = $isReadOnly -or -not $active -or -not $canEdit
+    if ($active -and -not $isReadOnly -and -not $canEdit) {
+        $warnTb.Text = 'Для редактирования сначала нажмите «Перезапустить от администратора».'
+    }
+    $saveBtn.IsEnabled = (-not $ed.IsReadOnly -and -not $Ctrl.IsBusy -and -not $Ctrl.PendingTrialProfile -and -not $Ctrl.PendingZapretTrial)
+}
+
+function Refresh-GuiStatus {
+    param([Parameter(Mandatory = $true)]$Ctrl)
+    $ctx = $Ctrl.Context
+    $st = Get-NetFixStatus -Context $ctx
+    $Ctrl.LastStatus = $st
+    $Ctrl.ProfileTrialId = if ($st.Phase -eq 'Switching') { [string](Get-GuiProp $ctx.State 'TrialId' '') } else { '' }
+    $Ctrl.EngineTrialId = if ($st.Phase -eq 'Updating' -and (Get-GuiProp $ctx.State 'EngineRollback' $null)) { [string]$ctx.State.PendingRunId } else { '' }
+    $Ctrl.PendingTrialProfile = [bool]$Ctrl.ProfileTrialId
+    $Ctrl.PendingZapretTrial = [bool]$Ctrl.EngineTrialId
+    if ($st.Error) { Append-GuiLogLine $Ctrl "[FAIL] $($st.Error)" }
+    if ($Ctrl.PendingTrialProfile) { $Ctrl.Controls['TrialStatusText'].Text = "Пробный профиль $($ctx.State.Pending). Подтвердите его или вернитесь к $($ctx.State.Profile)." }
+    if ($Ctrl.PendingZapretTrial) { $Ctrl.Controls['ZapretTrialStatusText'].Text = "Пробный движок с профилем $($ctx.State.Pending). Подтвердите его или выполните откат." }
+
+    $verTb = $Ctrl.Controls['AppVersionText']
+    if ($null -ne $verTb) {
+        $verTb.Text = "v$($st.AppVersion)"
+        if ($st.InstalledVersion -and $st.InstalledVersion -ne $st.AppVersion) { $verTb.Text += " • установлена $($st.InstalledVersion)" }
+    }
+
+    $privTb = $Ctrl.Controls['PrivilegeBadgeText']
+    $privBorder = $Ctrl.Controls['PrivilegeBadgeBorder']
+    $elevBtn = $Ctrl.Controls['ElevateButton']
+    if ($null -ne $privTb) {
+        if ($st.IsElevated) {
+            $privTb.Text = 'Администратор'
+            if ($null -ne $privBorder) { $privBorder.Background = '#DCFCE7'; $privBorder.BorderBrush = '#86EFAC' }
+            $privTb.Foreground = '#166534'
+        } else {
+            $privTb.Text = 'Обычный режим'
+            if ($null -ne $privBorder) { $privBorder.Background = '#FEF3C7'; $privBorder.BorderBrush = '#FCD34D' }
+            $privTb.Foreground = '#92400E'
+        }
+    }
+    if ($null -ne $elevBtn) {
+        $canElev = (-not $st.IsElevated -and -not [bool](Get-GuiProp $ctx 'IsSandbox' $false))
+        $elevBtn.Visibility = if ($canElev) { [Windows.Visibility]::Visible } else { [Windows.Visibility]::Collapsed }
+    }
+
+    $proxyBanner = if (Get-Command Get-NetFixProxyBanner -ErrorAction SilentlyContinue) {
+        Get-NetFixProxyBanner -Context $ctx
+    } elseif ($st.ProxyStatus -and $st.ProxyStatus.DisplayText) {
+        [string]$st.ProxyStatus.DisplayText
+    } else {
+        'Системный прокси не активен — проверки идут напрямую'
+    }
+    if (-not $ctx.IsSandbox) {
+        $mode = Get-NetFixConnectionMode
+        $proxyBanner = "Сеть $mode. Диагностика проверяет прямой путь. " + $proxyBanner
+    }
+    $proxyBannerTb = $Ctrl.Controls['ProxyStatusBannerText']
+    if ($null -ne $proxyBannerTb) { $proxyBannerTb.Text = $proxyBanner }
+    $ovProxy = $Ctrl.Controls['OverviewProxyText']
+    if ($null -ne $ovProxy) { $ovProxy.Text = $proxyBanner }
+
+    $statusTextRu = switch ($st.InstallStatus) {
+        'Running'          { 'Служба работает' }
+        'Stopped'          { 'Служба остановлена' }
+        'NotInstalled'     { 'Не установлен' }
+        'PendingOperation' { if ($Ctrl.PendingTrialProfile -or $Ctrl.PendingZapretTrial) { "Проба $($ctx.State.Pending)" } else { "Незавершённая операция ($($st.Phase))" } }
+        'Incomplete'       { if ($st.ServiceStatus -eq 'Unknown') { 'Состояние службы недоступно' } else { 'Установка требует проверки' } }
+        default            { "Требует внимания ($($st.InstallStatus))" }
+    }
+    $statusBadge = $Ctrl.Controls['StatusBadgeText']
+    $statusBorder = $Ctrl.Controls['StatusBadgeBorder']
+    if ($null -ne $statusBadge) {
+        $profInfo = if ($st.Profile -and $st.Phase -eq 'Active') { " • $($st.Profile)" } else { '' }
+        $statusBadge.Text = "$statusTextRu$profInfo"
+        if ($null -ne $statusBorder) {
+            switch ($st.InstallStatus) {
+                'Running' { $statusBorder.Background = '#DCFCE7'; $statusBorder.BorderBrush = '#86EFAC'; $statusBadge.Foreground = '#166534' }
+                'Stopped' { $statusBorder.Background = '#FEF3C7'; $statusBorder.BorderBrush = '#FCD34D'; $statusBadge.Foreground = '#92400E' }
+                'NotInstalled' { $statusBorder.Background = '#E2E8F0'; $statusBorder.BorderBrush = '#CBD5E1'; $statusBadge.Foreground = '#334155' }
+                default { $statusBorder.Background = '#FEE2E2'; $statusBorder.BorderBrush = '#FCA5A5'; $statusBadge.Foreground = '#991B1B' }
+            }
+        }
+    }
+
+    $ovSvc = $Ctrl.Controls['OverviewServiceStatusText']
+    if ($null -ne $ovSvc) {
+        $modeLabel = if ($st.ServiceMode) { " (режим: $($st.ServiceMode))" } else { '' }
+        $ovSvc.Text = "$statusTextRu$modeLabel"
+    }
+    $ovProf = $Ctrl.Controls['OverviewProfileText']
+    if ($null -ne $ovProf) {
+        $prevTxt = if ($st.PreviousProfile -and $st.PreviousProfile -ne $st.Profile) { " (предыдущий: $($st.PreviousProfile))" } else { '' }
+        $ovProf.Text = if ($st.Profile) { "$($st.Profile)$prevTxt" } elseif ($st.Error) { 'Не определён' } else { 'Не выбран (нет установки)' }
+        if ($Ctrl.PendingTrialProfile -or $Ctrl.PendingZapretTrial) { $ovProf.Text = "Проба $($ctx.State.Pending), сохранён $($st.Profile)" }
+    }
+    $ovAhl = $Ctrl.Controls['OverviewAutoHostlistText']
+    if ($null -ne $ovAhl) {
+        $ovAhl.Text = if ($st.AutoHostlist) { "ВКЛ (доменов: $($st.AutoHostlistCount))" } else { "ВЫКЛ (доменов: $($st.AutoHostlistCount))" }
+    }
+    $ovDisc = $Ctrl.Controls['OverviewDiscordText']
+    if ($null -ne $ovDisc) {
+        $ovDisc.Text = if ($st.DiscordUdpLabel) { $st.DiscordUdpLabel } else { 'Не определён' }
+    }
+    $ovDoh = $Ctrl.Controls['OverviewDohText']
+    $polText = 'Не настроен'
+    if (@($st.Policies).Count -gt 0) {
+        $polText = (@($st.Policies | ForEach-Object {
+            $m = if ((Get-GuiProp $_ 'Mode' 'secure') -eq 'automatic') { 'мягкий' } else { 'строгий' }
+            "$($_.Browser): $m ($($_.Resolver))"
+        })) -join '; '
+    }
+    if ($null -ne $ovDoh) { $ovDoh.Text = $polText }
+    $bpTb = $Ctrl.Controls['BrowserPoliciesText']
+    if ($null -ne $bpTb) { $bpTb.Text = "Текущие политики NetFix: $polText" }
+
+    $ovWd = $Ctrl.Controls['OverviewWinDivertText']
+    if ($null -ne $ovWd) {
+        if ($st.WinDivert) {
+            $ovWd.Text = "$($st.WinDivert.Status) ($($st.WinDivert.FilePath))"
+        } else {
+            $ovWd.Text = 'Не загружен'
+        }
+    }
+    $ovRun = $Ctrl.Controls['OverviewRunDirText']
+    if ($null -ne $ovRun) {
+        $ovRun.Text = if ($st.RunDir) { $st.RunDir } else { 'Каталог выполнения не создан' }
+    }
+
+    $tcpTsOn = $false
+    try { $tcpTsOn = Test-TcpTimestampsEnabled } catch {}
+    $tcpWarn = $Ctrl.Controls['TcpTimestampsWarningText']
+    if ($null -ne $tcpWarn) {
+        if ($tcpTsOn) {
+            $tcpWarn.Text = 'RFC 1323 TCP Timestamps включены (поддерживаются профили с tcp_ts, например Hybrid).'
+            $tcpWarn.Foreground = '#166534'
+        } else {
+            $tcpWarn.Text = 'Внимание: TCP Timestamps (RFC 1323) отключены или не подтверждены — профили с пометкой [tcp_ts] могут не работать; рекомендуются ALT2, General, ALT4, ALT6, ALT7, ALT8, ALT14.'
+            $tcpWarn.Foreground = '#92400E'
+        }
+    }
+
+    # Populate ProfilesListBox (all 25 Flowseal profiles)
+    $profListBox = $Ctrl.Controls['ProfilesListBox']
+    if ($null -ne $profListBox) {
+        $prevSelName = if ($profListBox.SelectedItem) { [string](Get-GuiProp $profListBox.SelectedItem 'Name' '') } else { '' }
+        $availProfiles = @(Get-AvailableProfiles -Context $ctx -RunDir $ctx.RunDir)
+        $profItems = [Collections.Generic.List[psobject]]::new()
+        foreach ($pName in $availProfiles) {
+            $usesTs = $false
+            try {
+                $pTxt = Get-ProfileText -Name $pName -Context $ctx
+                if ($pTxt -match 'tcp_ts=') { $usesTs = $true }
+            } catch {}
+            $isAct = ($st.Phase -eq 'Active' -and $st.Profile -and $pName -eq $st.Profile)
+            $tags = [Collections.Generic.List[string]]::new()
+            if ($isAct) { $tags.Add('активен') }
+            if ($usesTs) { $tags.Add('tcp_ts') }
+            $suffix = if ($tags.Count -gt 0) { ' [' + ($tags -join ', ') + ']' } else { '' }
+            $profItems.Add([pscustomobject]@{
+                Name        = $pName
+                IsActive    = $isAct
+                UsesTcpTs   = $usesTs
+                DisplayText = switch ($pName) {
+                    'VPN-Safe'    { "VPN-Safe $suffix · веб, без UDP и автообучения" }
+                    'Discord-LAN' { "Discord-LAN $suffix · Ethernet 192.168.x.x, без автообучения" }
+                    default       { "$pName$suffix" }
+                }
+            })
+        }
+        $profArr = $profItems.ToArray()
+        $profListBox.ItemsSource = $profArr
+        $targetSel = if ($prevSelName) { $prevSelName } elseif ($st.Profile) { $st.Profile } else { 'VPN-Safe' }
+        $selIdx = 0
+        for ($i = 0; $i -lt $profArr.Count; $i++) {
+            if ($targetSel -and $profArr[$i].Name -eq $targetSel) { $selIdx = $i; break }
+        }
+        if ($profArr.Count -gt 0) { $profListBox.SelectedIndex = $selIdx }
+    }
+
+    # Autohostlist view
+    $ahlSt = $Ctrl.Controls['AutoHostlistStatusText']
+    $ahlBtn = $Ctrl.Controls['AutoHostlistToggleButton']
+    if ($null -ne $ahlSt) {
+        $ahlSt.Text = if ($st.AutoHostlist) { "Автопоиск ТСПУ: ВКЛ (доменов: $($st.AutoHostlistCount))" } else { "Автопоиск ТСПУ: ВЫКЛ (доменов: $($st.AutoHostlistCount))" }
+        if ($st.Profile -in @('VPN-Safe','Discord-LAN')) { $ahlSt.Text = "$($st.Profile) • автообучение выключено" }
+    }
+    if ($null -ne $ahlBtn) {
+        $ahlBtn.Content = if ($st.AutoHostlist) { 'Выключить autohostlist' } else { 'Включить autohostlist' }
+    }
+    $ahlLb = $Ctrl.Controls['AutoHostlistListBox']
+    if ($null -ne $ahlLb) {
+        $ahlDomains = @()
+        if ($ctx.RunDir) {
+            try { $ahlDomains = @(Get-AutoHostlistDomains -Context $ctx) } catch {}
+        }
+        $ahlLb.ItemsSource = $ahlDomains
+    }
+
+    # Discord UDP templates (13 templates)
+    $discCombo = $Ctrl.Controls['DiscordTemplatesCombo']
+    $discActiveTb = $Ctrl.Controls['ActiveDiscordTemplateText']
+    if ($null -ne $discCombo) {
+        $templates = @(Get-DiscordUdpTemplates -Context $ctx)
+        $discCombo.ItemsSource = $templates
+        $activeTpl = $st.DiscordUdpTemplate
+        $selIdx = 0
+        if ($activeTpl) {
+            for ($i = 0; $i -lt $templates.Count; $i++) {
+                if ($templates[$i].Key -eq $activeTpl.Key) { $selIdx = $i; break }
+            }
+        }
+        if ($templates.Count -gt 0) { $discCombo.SelectedIndex = $selIdx }
+    }
+    if ($null -ne $discActiveTb) {
+        $discActiveTb.Text = "Активный шаблон: $(if ($st.DiscordUdpLabel) { $st.DiscordUdpLabel } else { 'не распознан' })"
+        if ($st.Profile -in @('VPN-Safe','EXP')) { $discActiveTb.Text = 'Этот профиль не использует шаблон Discord.' }
+    }
+
+    Refresh-GuiUserListEditor -Ctrl $Ctrl
+    Refresh-GuiSnapshots -Ctrl $Ctrl
+    if (-not $Ctrl.IsBusy) {
+        $message = [string]$Ctrl.Controls['OperationStatusText'].Text
+        if ($message -like 'Ошибка состояния.*' -or $message -notmatch '^(Ошибка|Операция отменена)') { $message = '' }
+        if ($st.Error) { $message = "Ошибка состояния. $($st.Error)" }
+        elseif ($ctx.Offline) { $message = 'Автономный режим. Сетевые проверки и загрузки выключены.' }
+        Set-GuiBusyState -Ctrl $Ctrl -Busy $false -StatusText $message
+    }
+}
+
+function Invoke-GuiActionRepair {
+    param([Parameter(Mandatory = $true)]$Ctrl)
+    if (-not (Test-GuiElevationOrPrompt -Ctrl $Ctrl)) { return }
+    Start-GuiBackgroundTask -Ctrl $Ctrl -TaskName 'Repair' -BusyMessage 'Восстановление состояния NetFix...' -AllowCancel:$false -WorkScript {
+        param($ctx, $argMap, $token, $onProgress)
+        $st = Read-State -Context $ctx
+        if (-not $st) { return 'Состояние state.json отсутствует.' }
+        if ($st.Phase -in @('Prepared', 'Installing', 'TrialInstall', 'CommittingInstall', 'Restoring')) {
+            Restore-NetFix -Context $ctx
+            return 'Незавершённая установка отменена и откачена.'
+        } elseif ($st.Phase -eq 'Switching') {
+            Repair-PendingProfile -Context $ctx
+            return 'Незавершённая смена профиля восстановлена.'
+        } elseif ($st.Phase -eq 'Updating') {
+            Repair-PendingUpdate -Context $ctx
+            return 'Незавершённое обновление откачено к прежней рабочей версии.'
+        } elseif ($st.Phase -eq 'Active') {
+            Verify-Own -Context $ctx
+            Assert-ActiveNetFixFiles $ctx $ctx.State.Profile (Get-StateAutoHostlist $ctx.State)
+            return 'Служба и целостность проверены — повреждений не обнаружено.'
+        }
+        return "Текущая фаза: $($st.Phase)"
+    } -OnComplete {
+        param($ctrl, $res)
+        $ctrl.PendingTrialProfile = $false
+        $ctrl.PendingZapretTrial = $false
+        Refresh-GuiStatus -Ctrl $ctrl
+        Set-GuiBusyState -Ctrl $ctrl -Busy $false
+        if ($res) { Append-GuiLogLine -Ctrl $ctrl -Line "[OK] $res" }
+    }
+}
+
+function New-NetFixGuiWindow {
+    [CmdletBinding()]
+    param([psobject]$Context = $null)
+
+    Ensure-GuiDependencies
+    $ctx = Resolve-NetFixContext $Context
+
+    Add-Type -AssemblyName PresentationFramework
+    Add-Type -AssemblyName PresentationCore
+    Add-Type -AssemblyName WindowsBase
+    Add-Type -AssemblyName System.Windows.Forms
+
+    $xaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="NetFix FriendPack — Панель управления, диагностики и обновлений"
+        Width="1180" Height="780" MinWidth="1000" MinHeight="680"
+        WindowStartupLocation="CenterScreen"
+        Background="#F1F5F9"
+        FontFamily="Segoe UI" FontSize="13"
+        UseLayoutRounding="True" SnapsToDevicePixels="True"
+        TextOptions.TextFormattingMode="Display">
+    <Window.Resources>
+        <Style TargetType="Button" x:Key="ModernButton">
+            <Setter Property="Background" Value="#FFFFFF"/>
+            <Setter Property="Foreground" Value="#0F172A"/>
+            <Setter Property="BorderBrush" Value="#CBD5E1"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="12,6"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="6" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="#F8FAFC"/>
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="#94A3B8"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="#E2E8F0"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="Bd" Property="Opacity" Value="0.48"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style TargetType="Button" x:Key="PrimaryButton" BasedOn="{StaticResource ModernButton}">
+            <Setter Property="Background" Value="#2563EB"/>
+            <Setter Property="Foreground" Value="#FFFFFF"/>
+            <Setter Property="BorderBrush" Value="#1D4ED8"/>
+            <Style.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter Property="Background" Value="#1D4ED8"/>
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+        <Style TargetType="Button" x:Key="SuccessButton" BasedOn="{StaticResource ModernButton}">
+            <Setter Property="Background" Value="#16A34A"/>
+            <Setter Property="Foreground" Value="#FFFFFF"/>
+            <Setter Property="BorderBrush" Value="#15803D"/>
+        </Style>
+        <Style TargetType="Button" x:Key="DangerButton" BasedOn="{StaticResource ModernButton}">
+            <Setter Property="Background" Value="#DC2626"/>
+            <Setter Property="Foreground" Value="#FFFFFF"/>
+            <Setter Property="BorderBrush" Value="#B91C1C"/>
+        </Style>
+        <Style TargetType="Border" x:Key="CardStyle">
+            <Setter Property="Background" Value="#FFFFFF"/>
+            <Setter Property="BorderBrush" Value="#E2E8F0"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="CornerRadius" Value="8"/>
+            <Setter Property="Padding" Value="14"/>
+            <Setter Property="Margin" Value="0,0,0,10"/>
+        </Style>
+        <Style TargetType="DataGrid">
+            <Setter Property="Background" Value="#FFFFFF"/>
+            <Setter Property="BorderBrush" Value="#CBD5E1"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="RowBackground" Value="#FFFFFF"/>
+            <Setter Property="AlternatingRowBackground" Value="#F8FAFC"/>
+            <Setter Property="GridLinesVisibility" Value="Horizontal"/>
+            <Setter Property="HorizontalGridLinesBrush" Value="#E2E8F0"/>
+            <Setter Property="HeadersVisibility" Value="Column"/>
+            <Setter Property="RowHeaderWidth" Value="0"/>
+            <Setter Property="AutoGenerateColumns" Value="False"/>
+            <Setter Property="IsReadOnly" Value="True"/>
+            <Setter Property="CanUserSortColumns" Value="True"/>
+            <Setter Property="SelectionMode" Value="Single"/>
+        </Style>
+    </Window.Resources>
+
+    <Grid Margin="14">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <!-- Header -->
+        <Border Grid.Row="0" Background="#FFFFFF" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8" Padding="14,10" Margin="0,0,0,8">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel Grid.Column="0" Orientation="Vertical">
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <TextBlock Text="NetFix FriendPack" FontSize="20" FontWeight="Bold" Foreground="#0F172A"/>
+                        <Border Background="#EFF6FF" BorderBrush="#BFDBFE" BorderThickness="1" CornerRadius="5" Padding="7,2" Margin="10,0,0,0" VerticalAlignment="Center">
+                            <TextBlock x:Name="AppVersionText" Text="NetFix FriendPack" FontSize="12" FontWeight="SemiBold" Foreground="#1D4ED8"/>
+                        </Border>
+                        <Border x:Name="StatusBadgeBorder" Background="#E2E8F0" BorderBrush="#CBD5E1" BorderThickness="1" CornerRadius="5" Padding="8,2" Margin="8,0,0,0" VerticalAlignment="Center">
+                            <TextBlock x:Name="StatusBadgeText" Text="Загрузка..." FontSize="12" FontWeight="SemiBold" Foreground="#334155"/>
+                        </Border>
+                    </StackPanel>
+                    <TextBlock Text="Управление обходом DPI (zapret2 / Flowseal), пакетная диагностика без прокси, DoH и обновление без VPN"
+                               FontSize="12" Foreground="#64748B" Margin="0,4,0,0"/>
+                </StackPanel>
+                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Border x:Name="PrivilegeBadgeBorder" Background="#FEF3C7" BorderBrush="#FCD34D" BorderThickness="1" CornerRadius="5" Padding="9,4" Margin="0,0,8,0" VerticalAlignment="Center">
+                        <TextBlock x:Name="PrivilegeBadgeText" Text="Обычный режим" FontSize="12" FontWeight="SemiBold" Foreground="#92400E"/>
+                    </Border>
+                    <Button x:Name="ElevateButton" Content="Перезапустить от администратора" Style="{StaticResource ModernButton}" Margin="0,0,0,0"/>
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <!-- Proxy Status Banner -->
+        <Border Grid.Row="1" Background="#EFF6FF" BorderBrush="#BFDBFE" BorderThickness="1" CornerRadius="6" Padding="10,6" Margin="0,0,0,8">
+            <StackPanel Orientation="Horizontal">
+                <TextBlock Text="Маршрут проверок: " FontWeight="SemiBold" Foreground="#1E40AF"/>
+                <TextBlock x:Name="ProxyStatusBannerText" Text="Определение системного прокси..." Foreground="#1E3A8A"/>
+            </StackPanel>
+        </Border>
+
+        <!-- 6 Main Tabs -->
+        <TabControl x:Name="MainTabs" Grid.Row="2" Background="#FFFFFF" BorderBrush="#CBD5E1" Padding="10">
+            <!-- Tab 1: Обзор и служба -->
+            <TabItem Header="Обзор и служба">
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <StackPanel Margin="4">
+                        <Border Style="{StaticResource CardStyle}">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="190"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                </Grid.RowDefinitions>
+                                <TextBlock Grid.Row="0" Grid.Column="0" Text="Состояние службы:" FontWeight="SemiBold" Foreground="#475569" Margin="0,3"/>
+                                <TextBlock x:Name="OverviewServiceStatusText" Grid.Row="0" Grid.Column="1" Text="—" Margin="0,3"/>
+
+                                <TextBlock Grid.Row="1" Grid.Column="0" Text="Активный профиль:" FontWeight="SemiBold" Foreground="#475569" Margin="0,3"/>
+                                <TextBlock x:Name="OverviewProfileText" Grid.Row="1" Grid.Column="1" Text="—" Margin="0,3"/>
+
+                                <TextBlock Grid.Row="2" Grid.Column="0" Text="Автопоиск ТСПУ:" FontWeight="SemiBold" Foreground="#475569" Margin="0,3"/>
+                                <TextBlock x:Name="OverviewAutoHostlistText" Grid.Row="2" Grid.Column="1" Text="—" Margin="0,3"/>
+
+                                <TextBlock Grid.Row="3" Grid.Column="0" Text="Шаблон Discord UDP:" FontWeight="SemiBold" Foreground="#475569" Margin="0,3"/>
+                                <TextBlock x:Name="OverviewDiscordText" Grid.Row="3" Grid.Column="1" Text="—" Margin="0,3"/>
+
+                                <TextBlock Grid.Row="4" Grid.Column="0" Text="DNS браузеров (DoH):" FontWeight="SemiBold" Foreground="#475569" Margin="0,3"/>
+                                <TextBlock x:Name="OverviewDohText" Grid.Row="4" Grid.Column="1" Text="—" TextWrapping="Wrap" Margin="0,3"/>
+
+                                <TextBlock Grid.Row="5" Grid.Column="0" Text="Драйвер WinDivert:" FontWeight="SemiBold" Foreground="#475569" Margin="0,3"/>
+                                <TextBlock x:Name="OverviewWinDivertText" Grid.Row="5" Grid.Column="1" Text="—" TextWrapping="Wrap" Margin="0,3"/>
+
+                                <TextBlock Grid.Row="6" Grid.Column="0" Text="Системный прокси:" FontWeight="SemiBold" Foreground="#475569" Margin="0,3"/>
+                                <TextBlock x:Name="OverviewProxyText" Grid.Row="6" Grid.Column="1" Text="—" TextWrapping="Wrap" Margin="0,3"/>
+
+                                <TextBlock Grid.Row="7" Grid.Column="0" Text="Каталог выполнения:" FontWeight="SemiBold" Foreground="#475569" Margin="0,3"/>
+                                <TextBlock x:Name="OverviewRunDirText" Grid.Row="7" Grid.Column="1" Text="—" TextWrapping="Wrap" Margin="0,3"/>
+                            </Grid>
+                        </Border>
+
+                        <Border Style="{StaticResource CardStyle}">
+                            <StackPanel>
+                                <TextBlock Text="Управление службой NetFixFriendPack2" FontSize="15" FontWeight="SemiBold" Margin="0,0,0,10"/>
+                                <WrapPanel>
+                                    <Button x:Name="RefreshStatusButton" Content="Обновить статус" Style="{StaticResource ModernButton}" Margin="0,0,8,8"/>
+                                    <Button x:Name="InstallButton" Content="Установить / Обновить службу" Style="{StaticResource PrimaryButton}" Margin="0,0,8,8"/>
+                                    <Button x:Name="StartServiceButton" Content="Запустить службу" Style="{StaticResource SuccessButton}" Margin="0,0,8,8"/>
+                                    <Button x:Name="StopServiceButton" Content="Остановить службу" Style="{StaticResource ModernButton}" Margin="0,0,8,8"/>
+                                    <Button x:Name="RepairButton" Content="Восстановить / Починить" Style="{StaticResource ModernButton}" Margin="0,0,8,8"/>
+                                    <Button x:Name="UndoButton" Content="Удалить и откатить (UNDO)" Style="{StaticResource DangerButton}" Margin="0,0,8,8"/>
+                                </WrapPanel>
+                                <TextBlock Text="Примечание: программа не является VPN, не добавляет корневые сертификаты и не меняет системный DNS сетевого адаптера. В обычном режиме без UAC доступны диагностика и просмотр профилей."
+                                           Foreground="#64748B" FontSize="12" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+
+            <!-- Tab 2: Диагностика и сравнение -->
+            <TabItem Header="Диагностика и сравнение">
+                <Grid Margin="4">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
+
+                    <Border Grid.Row="0" Style="{StaticResource CardStyle}">
+                        <StackPanel>
+                            <WrapPanel Margin="0,0,0,8">
+                                <StackPanel Margin="0,0,12,4">
+                                    <TextBlock Text="Домен для DNS-проверки:" FontSize="11" Foreground="#475569"/>
+                                    <TextBox x:Name="CustomDomainTextBox" Text="www.youtube.com" Width="170" Padding="6,4"/>
+                                </StackPanel>
+                                <StackPanel Margin="0,0,12,4">
+                                    <TextBlock Text="Свой DoH URL (необязательно):" FontSize="11" Foreground="#475569"/>
+                                    <TextBox x:Name="CustomDohTextBox" Text="" Width="230" Padding="6,4"/>
+                                </StackPanel>
+                                <StackPanel Margin="0,0,12,4">
+                                    <TextBlock Text="ID предмета Steam Workshop:" FontSize="11" Foreground="#475569"/>
+                                    <TextBox x:Name="WorkshopIdTextBox" Text="" Width="150" Padding="6,4"/>
+                                </StackPanel>
+                                <CheckBox x:Name="IncludeSystemDnsCheckBox" Content="Включить системный DNS" IsChecked="True" VerticalAlignment="Bottom" Margin="0,0,12,8"/>
+                                <Button x:Name="RunBatchDiagButton" Content="Запустить пакетную проверку" Style="{StaticResource PrimaryButton}" VerticalAlignment="Bottom" Margin="0,0,8,4"/>
+                                <Button x:Name="CancelDiagButton" Content="Отмена" Style="{StaticResource DangerButton}" IsEnabled="False" VerticalAlignment="Bottom" Margin="0,0,0,4"/>
+                            </WrapPanel>
+                            <TextBlock x:Name="DiagnosticsSummaryText" Text="Нажмите «Запустить пакетную проверку» для тестирования DoH, DNS по UDP/53 открытым текстом, HTTPS до 32 КиБ, Steam Workshop и STUN без прокси. Голос в Discord проверьте звонком."
+                                       Foreground="#475569" FontSize="12" TextWrapping="Wrap"/>
+                        </StackPanel>
+                    </Border>
+
+                    <DataGrid x:Name="DiagnosticsResultsGrid" Grid.Row="1" Margin="0,0,0,8">
+                        <DataGrid.RowStyle>
+                            <Style TargetType="DataGridRow">
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding Status}" Value="OK">
+                                        <Setter Property="Background" Value="#F0FDF4"/>
+                                    </DataTrigger>
+                                    <DataTrigger Binding="{Binding Status}" Value="FAIL">
+                                        <Setter Property="Background" Value="#FEF2F2"/>
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </DataGrid.RowStyle>
+                        <DataGrid.Columns>
+                            <DataGridTextColumn Header="Ресурс" Binding="{Binding Label}" Width="190"/>
+                            <DataGridTextColumn Header="Категория" Binding="{Binding Category}" Width="95"/>
+                            <DataGridTextColumn Header="Протокол" Binding="{Binding Transport}" Width="75"/>
+                            <DataGridTextColumn Header="Статус" Binding="{Binding Status}" Width="65"/>
+                            <DataGridTextColumn Header="Код" Binding="{Binding HttpCode}" Width="55"/>
+                            <DataGridTextColumn Header="Задержка, мс" Binding="{Binding LatencyMs}" Width="90"/>
+                            <DataGridTextColumn Header="Байт" Binding="{Binding BytesRead}" Width="70"/>
+                            <DataGridTextColumn Header="IP" Binding="{Binding ResolvedIp}" Width="115"/>
+                            <DataGridTextColumn Header="Детали" Binding="{Binding Note}" Width="*"/>
+                        </DataGrid.Columns>
+                    </DataGrid>
+
+                    <Border Grid.Row="2" Background="#F8FAFC" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="6" Padding="8" Margin="0,0,0,8">
+                        <StackPanel>
+                            <WrapPanel Margin="0,0,0,4">
+                                <TextBlock Text="Снимок A:" VerticalAlignment="Center" Margin="0,0,6,0" FontWeight="SemiBold"/>
+                                <ComboBox x:Name="SnapshotASelector" DisplayMemberPath="DisplayText" Width="260" Margin="0,0,10,0"/>
+                                <TextBlock Text="Снимок B:" VerticalAlignment="Center" Margin="0,0,6,0" FontWeight="SemiBold"/>
+                                <ComboBox x:Name="SnapshotBSelector" DisplayMemberPath="DisplayText" Width="260" Margin="0,0,10,0"/>
+                                <Button x:Name="CompareSnapshotsButton" Content="Сравнить" Style="{StaticResource PrimaryButton}" Margin="0,0,8,0"/>
+                                <Button x:Name="ExportTxtButton" Content="Экспорт .txt" Style="{StaticResource ModernButton}" Margin="0,0,6,0"/>
+                                <Button x:Name="ExportCsvButton" Content="Экспорт .csv" Style="{StaticResource ModernButton}" Margin="0,0,6,0"/>
+                                <Button x:Name="ExportJsonButton" Content="Экспорт .json" Style="{StaticResource ModernButton}" Margin="0,0,6,0"/>
+                                <Button x:Name="CopySummaryButton" Content="Копировать" Style="{StaticResource ModernButton}"/>
+                            </WrapPanel>
+                            <TextBlock x:Name="ComparisonSummaryText" Text="Снимки сохраняются автоматически после каждого замера в рамках сеанса." Foreground="#475569" FontSize="12"/>
+                        </StackPanel>
+                    </Border>
+
+                    <DataGrid x:Name="ComparisonGrid" Grid.Row="3">
+                        <DataGrid.RowStyle>
+                            <Style TargetType="DataGridRow">
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding Verdict}" Value="Восстановление">
+                                        <Setter Property="Background" Value="#DCFCE7"/>
+                                    </DataTrigger>
+                                    <DataTrigger Binding="{Binding Verdict}" Value="Улучшение">
+                                        <Setter Property="Background" Value="#DCFCE7"/>
+                                    </DataTrigger>
+                                    <DataTrigger Binding="{Binding Verdict}" Value="Ухудшение">
+                                        <Setter Property="Background" Value="#FEF3C7"/>
+                                    </DataTrigger>
+                                    <DataTrigger Binding="{Binding Verdict}" Value="Отказ">
+                                        <Setter Property="Background" Value="#FEE2E2"/>
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </DataGrid.RowStyle>
+                        <DataGrid.Columns>
+                            <DataGridTextColumn Header="Ресурс" Binding="{Binding Label}" Width="180"/>
+                            <DataGridTextColumn Header="Категория" Binding="{Binding Category}" Width="90"/>
+                            <DataGridTextColumn Header="Протокол" Binding="{Binding Transport}" Width="75"/>
+                            <DataGridTextColumn Header="До" Binding="{Binding BeforeStatus}" Width="60"/>
+                            <DataGridTextColumn Header="После" Binding="{Binding AfterStatus}" Width="60"/>
+                            <DataGridTextColumn Header="До, мс" Binding="{Binding BeforeMs}" Width="70"/>
+                            <DataGridTextColumn Header="После, мс" Binding="{Binding AfterMs}" Width="75"/>
+                            <DataGridTextColumn Header="Δ мс" Binding="{Binding DeltaMs}" Width="70"/>
+                            <DataGridTextColumn Header="До, Б" Binding="{Binding BeforeBytes}" Width="70"/>
+                            <DataGridTextColumn Header="После, Б" Binding="{Binding AfterBytes}" Width="75"/>
+                            <DataGridTextColumn Header="Вердикт" Binding="{Binding Verdict}" Width="*"/>
+                        </DataGrid.Columns>
+                    </DataGrid>
+                </Grid>
+            </TabItem>
+
+            <!-- Tab 3: Профили и списки -->
+            <TabItem Header="Профили и списки">
+                <Grid Margin="4">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="340"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+
+                    <!-- Left: Profiles & Trial Switch -->
+                    <Border Grid.Column="0" Style="{StaticResource CardStyle}" Margin="0,0,10,0">
+                        <Grid>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="*"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                            </Grid.RowDefinitions>
+                            <TextBlock Grid.Row="0" Text="Профили обхода Flowseal (25 шт.)" FontWeight="SemiBold" FontSize="14" Margin="0,0,0,4"/>
+                            <TextBlock x:Name="TcpTimestampsWarningText" Grid.Row="1" Text="" FontSize="11" TextWrapping="Wrap" Margin="0,0,0,6"/>
+                            <ListBox x:Name="ProfilesListBox" Grid.Row="2" DisplayMemberPath="DisplayText" Margin="0,0,0,8"/>
+
+                            <StackPanel Grid.Row="3" Margin="0,0,0,8">
+                                <TextBlock Text="Цель пробного замера (До / После):" FontSize="11" Foreground="#475569"/>
+                                <ComboBox x:Name="TrialGoalCombo" Margin="0,2,0,4"/>
+                                <TextBox x:Name="TrialCustomUriTextBox" Text="https://www.youtube.com/" Padding="5,3" Margin="0,0,0,6"/>
+                                <WrapPanel>
+                                    <Button x:Name="TrialSwitchButton" Content="Пробное переключение" Style="{StaticResource PrimaryButton}" Margin="0,0,6,6"/>
+                                    <Button x:Name="QuickSwitchButton" Content="Переключить быстро" Style="{StaticResource ModernButton}" Margin="0,0,0,6"/>
+                                </WrapPanel>
+                                <WrapPanel>
+                                    <Button x:Name="ConfirmTrialProfileButton" Content="Оставить профиль" Style="{StaticResource SuccessButton}" IsEnabled="False" Margin="0,0,6,4"/>
+                                    <Button x:Name="RollbackTrialProfileButton" Content="Откатить" Style="{StaticResource DangerButton}" IsEnabled="False" Margin="0,0,0,4"/>
+                                </WrapPanel>
+                                <TextBlock x:Name="TrialStatusText" Text="" FontSize="12" TextWrapping="Wrap" Foreground="#334155"/>
+                            </StackPanel>
+
+                            <TextBox x:Name="ProfileDetailsTextBox" Grid.Row="4" Height="90" IsReadOnly="True" TextWrapping="Wrap"
+                                     VerticalScrollBarVisibility="Auto" FontFamily="Consolas" FontSize="11" Background="#F8FAFC"/>
+                        </Grid>
+                    </Border>
+
+                    <!-- Right: Autohostlist, User Lists & Discord UDP -->
+                    <ScrollViewer Grid.Column="1" VerticalScrollBarVisibility="Auto">
+                        <StackPanel>
+                            <Border Style="{StaticResource CardStyle}">
+                                <StackPanel>
+                                    <DockPanel Margin="0,0,0,6">
+                                        <TextBlock x:Name="AutoHostlistStatusText" Text="Автопоиск ТСПУ (autohostlist)" FontWeight="SemiBold" FontSize="14" VerticalAlignment="Center"/>
+                                        <Button x:Name="AutoHostlistToggleButton" Content="Вкл / Выкл autohostlist" Style="{StaticResource ModernButton}" HorizontalAlignment="Right"/>
+                                    </DockPanel>
+                                    <ListBox x:Name="AutoHostlistListBox" Height="95" Margin="0,0,0,8"/>
+                                    <WrapPanel>
+                                        <Button x:Name="ClearAutoHostlistButton" Content="Очистить autohostlist" Style="{StaticResource ModernButton}" Margin="0,0,8,4"/>
+                                        <Button x:Name="MoveToExcludeButton" Content="Выбранный → в исключения" Style="{StaticResource ModernButton}" Margin="0,0,8,4"/>
+                                        <TextBox x:Name="AddToGeneralDomainTextBox" Width="170" Padding="5,4" Margin="0,0,6,4"/>
+                                        <Button x:Name="AddToGeneralButton" Content="В общий список" ToolTip="list-general-user.txt используется обычными профилями. VPN-Safe и Discord-LAN его не читают." Style="{StaticResource PrimaryButton}" Margin="0,0,0,4"/>
+                                    </WrapPanel>
+                                </StackPanel>
+                            </Border>
+
+                            <Border Style="{StaticResource CardStyle}">
+                                <StackPanel>
+                            <TextBlock Text="Редактор списков доменов и IP" FontWeight="SemiBold" FontSize="14" Margin="0,0,0,6"/>
+                            <ComboBox x:Name="UserListSelectorCombo" DisplayMemberPath="Label" HorizontalAlignment="Stretch"/>
+                            <WrapPanel Margin="0,6,0,6">
+                                <Button x:Name="SaveUserListButton" Content="Сохранить список" Style="{StaticResource PrimaryButton}" Margin="0,0,6,0"/>
+                                <Button x:Name="ReloadListButton" Content="Перечитать" Style="{StaticResource ModernButton}"/>
+                            </WrapPanel>
+                                    <TextBlock x:Name="ListOverlapWarningText" Text="" FontSize="11" Foreground="#B45309" TextWrapping="Wrap" Margin="0,0,0,4"/>
+                                    <TextBox x:Name="UserListEditorTextBox" Height="115" AcceptsReturn="True" VerticalScrollBarVisibility="Auto"
+                                             FontFamily="Consolas" FontSize="12"/>
+                                </StackPanel>
+                            </Border>
+
+                            <Border Style="{StaticResource CardStyle}">
+                                <StackPanel>
+                                    <TextBlock Text="Шаблон голоса Discord UDP (ACTIVE_DISCORD_UDP.bin, 13 вариантов)" FontWeight="SemiBold" FontSize="14" Margin="0,0,0,6"/>
+                                    <WrapPanel>
+                                        <ComboBox x:Name="DiscordTemplatesCombo" DisplayMemberPath="Label" Width="280" Margin="0,0,8,4"/>
+                                        <Button x:Name="ApplyDiscordTemplateButton" Content="Применить шаблон Discord UDP" Style="{StaticResource PrimaryButton}" Margin="0,0,10,4"/>
+                                        <TextBlock x:Name="ActiveDiscordTemplateText" Text="Активный шаблон: —" VerticalAlignment="Center" Foreground="#475569"/>
+                                    </WrapPanel>
+                                </StackPanel>
+                            </Border>
+                        </StackPanel>
+                    </ScrollViewer>
+                </Grid>
+            </TabItem>
+
+            <!-- Tab 4: DNS браузеров (DoH) -->
+            <TabItem Header="DNS браузеров (DoH)">
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <StackPanel Margin="4">
+                        <Border Style="{StaticResource CardStyle}">
+                            <StackPanel>
+                                <DockPanel Margin="0,0,0,8">
+                                    <TextBlock Text="Проверка доступности DoH-резолверов (напрямую мимо прокси)" FontWeight="SemiBold" FontSize="15" VerticalAlignment="Center"/>
+                                    <Button x:Name="CheckDohResolversButton" Content="Проверить DoH-серверы" Style="{StaticResource PrimaryButton}" HorizontalAlignment="Right"/>
+                                </DockPanel>
+                                <DataGrid x:Name="DohAvailabilityGrid" Height="170">
+                                    <DataGrid.Columns>
+                                        <DataGridTextColumn Header="Резолвер" Binding="{Binding Label}" Width="190"/>
+                                        <DataGridTextColumn Header="Протокол" Binding="{Binding Transport}" Width="75"/>
+                                        <DataGridTextColumn Header="Статус" Binding="{Binding Status}" Width="65"/>
+                                        <DataGridTextColumn Header="Задержка, мс" Binding="{Binding LatencyMs}" Width="90"/>
+                                        <DataGridTextColumn Header="IP" Binding="{Binding ResolvedIp}" Width="120"/>
+                                        <DataGridTextColumn Header="Примечание" Binding="{Binding Note}" Width="*"/>
+                                    </DataGrid.Columns>
+                                </DataGrid>
+                            </StackPanel>
+                        </Border>
+
+                        <Border Style="{StaticResource CardStyle}">
+                            <StackPanel>
+                                <TextBlock Text="Настройка политик защищённого DNS для Google Chrome (83+) и Mozilla Firefox (124+)" FontWeight="SemiBold" FontSize="15" Margin="0,0,0,8"/>
+                                <TextBlock x:Name="BrowserPoliciesText" Text="Текущие политики NetFix: —" Foreground="#334155" TextWrapping="Wrap" Margin="0,0,0,10"/>
+                                <WrapPanel Margin="0,0,0,10">
+                                    <StackPanel Margin="0,0,14,4">
+                                        <TextBlock Text="Провайдер DoH:" FontSize="11" Foreground="#475569"/>
+                                        <ComboBox x:Name="DohResolverCombo" DisplayMemberPath="Label" Width="280"/>
+                                    </StackPanel>
+                                    <StackPanel Margin="0,0,14,4">
+                                        <TextBlock Text="Режим применения:" FontSize="11" Foreground="#475569"/>
+                                        <ComboBox x:Name="DohModeCombo" DisplayMemberPath="Label" Width="280"/>
+                                    </StackPanel>
+                                </WrapPanel>
+                                <WrapPanel>
+                                    <Button x:Name="ApplyChromeDohButton" Content="Применить для Chrome" Style="{StaticResource PrimaryButton}" Margin="0,0,8,6"/>
+                                    <Button x:Name="ApplyFirefoxDohButton" Content="Применить для Firefox" Style="{StaticResource PrimaryButton}" Margin="0,0,8,6"/>
+                                    <Button x:Name="UndoChromeDohButton" Content="Отменить Chrome" Style="{StaticResource ModernButton}" Margin="0,0,8,6"/>
+                                    <Button x:Name="UndoFirefoxDohButton" Content="Отменить Firefox" Style="{StaticResource ModernButton}" Margin="0,0,8,6"/>
+                                    <Button x:Name="UndoAllDohButton" Content="Отключить все DoH-политики NetFix" Style="{StaticResource DangerButton}" Margin="0,0,0,6"/>
+                                </WrapPanel>
+                                <TextBlock Text="Политика записывается только для неуправляемых домашних ПК без существующих политик браузера. После изменения полностью перезапустите браузер (проверка: chrome://policy или about:policies)."
+                                           Foreground="#64748B" FontSize="12" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+
+            <!-- Tab 5: Обновление и Zapret -->
+            <TabItem Header="Обновление и Zapret">
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <StackPanel Margin="4">
+                        <Border Style="{StaticResource CardStyle}">
+                            <StackPanel>
+                                <TextBlock Text="Обновление NetFix FriendPack в 1 клик без VPN (api.github.com + codeload.github.com)" FontWeight="SemiBold" FontSize="15" Margin="0,0,0,8"/>
+                                <WrapPanel Margin="0,0,0,6">
+                                    <Button x:Name="CheckNetFixUpdateButton" Content="Проверить обновление" Style="{StaticResource ModernButton}" Margin="0,0,8,4"/>
+                                    <Button x:Name="UpdateNetFixButton" Content="Обновить NetFix в 1 клик (без VPN)" Style="{StaticResource PrimaryButton}" Margin="0,0,8,4"/>
+                                </WrapPanel>
+                                <TextBlock x:Name="NetFixUpdateStatusText" Text="Проверяет SHA256SUMS.txt и подпись WinDivert64.sys, не обращается к release-assets.githubusercontent.com." Foreground="#475569" TextWrapping="Wrap"/>
+                            </StackPanel>
+                        </Border>
+
+                        <Border Style="{StaticResource CardStyle}">
+                            <StackPanel>
+                                <TextBlock Text="Загрузка оригинального релиза Flowseal (Flowseal/zapret-discord-youtube)" FontWeight="SemiBold" FontSize="15" Margin="0,0,0,8"/>
+                                <WrapPanel Margin="0,0,0,6">
+                                    <Button x:Name="DownloadFlowsealButton" Content="Скачать свежий Flowseal (codeload)" Style="{StaticResource ModernButton}" Margin="0,0,12,4"/>
+                                    <CheckBox x:Name="AllowFlowsealAssetCheckBox" Content="Разрешить release-asset (если codeload без бинарников и есть VPN)" VerticalAlignment="Center"/>
+                                </WrapPanel>
+                                <TextBlock x:Name="FlowsealStatusText" Text="Готово к проверке последнего релиза Flowseal." Foreground="#475569" TextWrapping="Wrap"/>
+                            </StackPanel>
+                        </Border>
+
+                        <Border Style="{StaticResource CardStyle}">
+                            <StackPanel>
+                                <TextBlock Text="Подкинуть новый zapret (с немедленным сравнительным тестом и откатом)" FontWeight="SemiBold" FontSize="15" Margin="0,0,0,8"/>
+                                <TextBlock Text="Способ 1 — скачать и проверить из релиза по кнопке:" FontSize="12" Foreground="#475569" Margin="0,0,0,4"/>
+                                <WrapPanel Margin="0,0,0,10">
+                                    <Button x:Name="DropInNetFixReleaseButton" Content="Подкинуть из релиза NetFix" Style="{StaticResource PrimaryButton}" Margin="0,0,8,4"/>
+                                    <Button x:Name="DropInFlowsealReleaseButton" Content="Подкинуть из релиза Flowseal" Style="{StaticResource ModernButton}" Margin="0,0,0,4"/>
+                                </WrapPanel>
+                                <TextBlock Text="Способ 2 — выбрать локальную папку (или bin\) или .zip архив:" FontSize="12" Foreground="#475569" Margin="0,0,0,4"/>
+                                <DockPanel Margin="0,0,0,8">
+                                    <Button x:Name="BrowseZapretFolderButton" Content="Выбрать папку..." Style="{StaticResource ModernButton}" DockPanel.Dock="Right" Margin="6,0,0,0"/>
+                                    <Button x:Name="BrowseZapretZipButton" Content="Выбрать .zip..." Style="{StaticResource ModernButton}" DockPanel.Dock="Right" Margin="6,0,0,0"/>
+                                    <TextBox x:Name="ZapretPathTextBox" Padding="6,4"/>
+                                </DockPanel>
+                                <WrapPanel Margin="0,0,0,8">
+                                    <Button x:Name="TestAndSwitchZapretButton" Content="Проверить и запустить пробный тест" Style="{StaticResource PrimaryButton}" Margin="0,0,8,4"/>
+                                    <Button x:Name="ConfirmZapretButton" Content="Оставить новый zapret" Style="{StaticResource SuccessButton}" IsEnabled="False" Margin="0,0,8,4"/>
+                                    <Button x:Name="RollbackZapretButton" Content="Откатить" Style="{StaticResource DangerButton}" IsEnabled="False" Margin="0,0,0,4"/>
+                                </WrapPanel>
+                                <TextBlock x:Name="ZapretTrialStatusText" Text="Проверка включает валидацию подписи WinDivert64.sys, dry-run winws2.exe и пакетный замер До / После." Foreground="#475569" TextWrapping="Wrap" Margin="0,0,0,8"/>
+                                <DataGrid x:Name="ZapretComparisonGrid" Height="180">
+                                    <DataGrid.RowStyle>
+                                        <Style TargetType="DataGridRow">
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding Verdict}" Value="Восстановление">
+                                                    <Setter Property="Background" Value="#DCFCE7"/>
+                                                </DataTrigger>
+                                                <DataTrigger Binding="{Binding Verdict}" Value="Улучшение">
+                                                    <Setter Property="Background" Value="#DCFCE7"/>
+                                                </DataTrigger>
+                                                <DataTrigger Binding="{Binding Verdict}" Value="Ухудшение">
+                                                    <Setter Property="Background" Value="#FEF3C7"/>
+                                                </DataTrigger>
+                                                <DataTrigger Binding="{Binding Verdict}" Value="Отказ">
+                                                    <Setter Property="Background" Value="#FEE2E2"/>
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </DataGrid.RowStyle>
+                                    <DataGrid.Columns>
+                                        <DataGridTextColumn Header="Ресурс" Binding="{Binding Label}" Width="180"/>
+                                        <DataGridTextColumn Header="До" Binding="{Binding BeforeStatus}" Width="60"/>
+                                        <DataGridTextColumn Header="После" Binding="{Binding AfterStatus}" Width="60"/>
+                                        <DataGridTextColumn Header="До, мс" Binding="{Binding BeforeMs}" Width="70"/>
+                                        <DataGridTextColumn Header="После, мс" Binding="{Binding AfterMs}" Width="75"/>
+                                        <DataGridTextColumn Header="Δ мс" Binding="{Binding DeltaMs}" Width="70"/>
+                                        <DataGridTextColumn Header="Вердикт" Binding="{Binding Verdict}" Width="*"/>
+                                    </DataGrid.Columns>
+                                </DataGrid>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+
+            <!-- Tab 6: Журнал -->
+            <TabItem Header="Журнал">
+                <Grid Margin="4">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
+                    <WrapPanel Grid.Row="0" Margin="0,0,0,8">
+                        <Button x:Name="ClearLogButton" Content="Очистить" Style="{StaticResource ModernButton}" Margin="0,0,8,0"/>
+                        <Button x:Name="CopyLogButton" Content="Копировать журнал" Style="{StaticResource ModernButton}" Margin="0,0,8,0"/>
+                        <Button x:Name="SaveLogButton" Content="Сохранить в файл..." Style="{StaticResource ModernButton}"/>
+                    </WrapPanel>
+                    <TextBox x:Name="LogTextBox" Grid.Row="1" IsReadOnly="True" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
+                             TextWrapping="NoWrap" FontFamily="Consolas" FontSize="12" Background="#0F172A" Foreground="#E2E8F0" Padding="8"/>
+                </Grid>
+            </TabItem>
+        </TabControl>
+
+        <!-- Footer Status & Operation Lock Bar -->
+        <Border Grid.Row="3" Background="#FFFFFF" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="6" Padding="10,6" Margin="0,8,0,0">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="180"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <TextBlock x:Name="OperationStatusText" Grid.Column="0" Text="Готово" VerticalAlignment="Center" Foreground="#334155"/>
+                <ProgressBar x:Name="OperationProgressBar" Grid.Column="1" Height="14" Margin="10,0" Minimum="0" Maximum="100" Value="0" VerticalAlignment="Center"/>
+                <Button x:Name="HeaderCancelButton" Grid.Column="2" Content="Отмена" Style="{StaticResource DangerButton}" Padding="10,4" IsEnabled="False"/>
+            </Grid>
+        </Border>
+    </Grid>
+</Window>
+'@
+
+    $reader = [Xml.XmlReader]::Create([IO.StringReader]::new($xaml))
+    try {
+        $window = [Windows.Markup.XamlReader]::Load($reader)
+    } finally {
+        $reader.Dispose()
+    }
+
+    $controlNames = @(
+        'MainTabs', 'AppVersionText', 'StatusBadgeBorder', 'StatusBadgeText',
+        'PrivilegeBadgeBorder', 'PrivilegeBadgeText', 'ElevateButton', 'ProxyStatusBannerText',
+        'OverviewServiceStatusText', 'OverviewProfileText', 'OverviewAutoHostlistText',
+        'OverviewDiscordText', 'OverviewDohText', 'OverviewWinDivertText', 'OverviewProxyText', 'OverviewRunDirText',
+        'RefreshStatusButton', 'InstallButton', 'StartServiceButton', 'StopServiceButton', 'RepairButton', 'UndoButton',
+        'CustomDomainTextBox', 'CustomDohTextBox', 'WorkshopIdTextBox', 'IncludeSystemDnsCheckBox',
+        'RunBatchDiagButton', 'CancelDiagButton', 'DiagnosticsSummaryText', 'DiagnosticsResultsGrid',
+        'SnapshotASelector', 'SnapshotBSelector', 'CompareSnapshotsButton', 'ComparisonSummaryText', 'ComparisonGrid',
+        'ExportTxtButton', 'ExportCsvButton', 'ExportJsonButton', 'CopySummaryButton',
+        'ProfilesListBox', 'TcpTimestampsWarningText', 'ProfileDetailsTextBox',
+        'TrialGoalCombo', 'TrialCustomUriTextBox', 'TrialSwitchButton', 'QuickSwitchButton',
+        'ConfirmTrialProfileButton', 'RollbackTrialProfileButton', 'TrialStatusText',
+        'AutoHostlistStatusText', 'AutoHostlistToggleButton', 'AutoHostlistListBox',
+        'ClearAutoHostlistButton', 'MoveToExcludeButton', 'AddToGeneralDomainTextBox', 'AddToGeneralButton',
+        'UserListSelectorCombo', 'UserListEditorTextBox', 'SaveUserListButton', 'ReloadListButton', 'ListOverlapWarningText',
+        'DiscordTemplatesCombo', 'ActiveDiscordTemplateText', 'ApplyDiscordTemplateButton',
+        'CheckDohResolversButton', 'DohAvailabilityGrid', 'BrowserPoliciesText',
+        'DohResolverCombo', 'DohModeCombo', 'ApplyChromeDohButton', 'ApplyFirefoxDohButton',
+        'UndoChromeDohButton', 'UndoFirefoxDohButton', 'UndoAllDohButton',
+        'CheckNetFixUpdateButton', 'UpdateNetFixButton', 'NetFixUpdateStatusText',
+        'DownloadFlowsealButton', 'AllowFlowsealAssetCheckBox', 'FlowsealStatusText',
+        'DropInNetFixReleaseButton', 'DropInFlowsealReleaseButton', 'ZapretPathTextBox',
+        'BrowseZapretFolderButton', 'BrowseZapretZipButton', 'TestAndSwitchZapretButton',
+        'ConfirmZapretButton', 'RollbackZapretButton', 'ZapretTrialStatusText', 'ZapretComparisonGrid',
+        'LogTextBox', 'ClearLogButton', 'CopyLogButton', 'SaveLogButton',
+        'OperationStatusText', 'OperationProgressBar', 'HeaderCancelButton'
+    )
+
+    $controls = @{}
+    foreach ($cn in $controlNames) {
+        $controls[$cn] = $window.FindName($cn)
+    }
+
+    $ctrl = [pscustomobject]@{
+        Window              = $window
+        Context             = $ctx
+        Controls            = $controls
+        IsBusy              = $false
+        PendingTrialProfile = $false
+        PendingZapretTrial  = $false
+        ProfileTrialId      = ''
+        EngineTrialId       = ''
+        Handlers            = @{}
+        ListDrafts          = @{}
+        EditorFile          = ''
+        EditorOriginal      = ''
+        EditorHash          = ''
+        LastStatus          = $null
+        LastComparison      = $null
+        ActiveWorker        = $null
+        LogQueue            = [Collections.Concurrent.ConcurrentQueue[string]]::new()
+        EventQueue          = [Collections.Concurrent.ConcurrentQueue[psobject]]::new()
+        LogLines            = [Collections.Generic.List[string]]::new()
+        Timer               = $null
+        OriginalLogSink     = $ctx.LogSink
+    }
+
+    $ctrl | Add-Member -MemberType ScriptMethod -Name 'RefreshStatus' -Value {
+        Refresh-GuiStatus -Ctrl $this
+    }
+    $ctrl | Add-Member -MemberType ScriptMethod -Name 'Cleanup' -Value {
+        if ($this.Timer) {
+            try { $this.Timer.Stop() } catch {}
+        }
+        Stop-GuiActiveWorker -Ctrl $this -Wait:$true
+        if ($this.Context) {
+            $this.Context.LogSink = $this.OriginalLogSink
+        }
+    }
+
+    $window.Tag = $ctrl
+
+    # Initialize static combos
+    $controls['TrialGoalCombo'].DisplayMemberPath = 'Label'
+    $controls['TrialGoalCombo'].ItemsSource = @(
+        [pscustomobject]@{ Label = 'YouTube (https://www.youtube.com/)'; Uri = 'https://www.youtube.com/' },
+        [pscustomobject]@{ Label = 'Discord (https://discord.com/)'; Uri = 'https://discord.com/' },
+        [pscustomobject]@{ Label = 'Steam Workshop (steamcommunity.com)'; Uri = 'https://steamcommunity.com/workshop/' },
+        [pscustomobject]@{ Label = 'Spotify (https://open.spotify.com/)'; Uri = 'https://open.spotify.com/' },
+        [pscustomobject]@{ Label = 'Свой URL (укажите ниже)'; Uri = '' }
+    )
+    $controls['TrialGoalCombo'].SelectedIndex = 0
+
+    $controls['UserListSelectorCombo'].ItemsSource = @(
+        [pscustomobject]@{ FileName = 'list-general-user.txt'; Label = 'list-general-user.txt (обычные профили)'; ReadOnly = $false },
+        [pscustomobject]@{ FileName = 'list-custom-user.txt'; Label = 'list-custom-user.txt (Hybrid)'; ReadOnly = $false },
+        [pscustomobject]@{ FileName = 'list-exclude-user.txt'; Label = 'list-exclude-user.txt (свои исключения)'; ReadOnly = $false },
+        [pscustomobject]@{ FileName = 'ipset-exclude-user.txt'; Label = 'ipset-exclude-user.txt (свои исключения IP)'; ReadOnly = $false },
+        [pscustomobject]@{ FileName = 'list-general.txt'; Label = 'list-general.txt (системный — только чтение)'; ReadOnly = $true },
+        [pscustomobject]@{ FileName = 'list-google.txt'; Label = 'list-google.txt (системный — только чтение)'; ReadOnly = $true },
+        [pscustomobject]@{ FileName = 'list-exclude.txt'; Label = 'list-exclude.txt (системный — только чтение)'; ReadOnly = $true },
+        [pscustomobject]@{ FileName = 'ipset-all.txt'; Label = 'ipset-all.txt (системный — только чтение)'; ReadOnly = $true },
+        [pscustomobject]@{ FileName = 'ipset-exclude.txt'; Label = 'ipset-exclude.txt (системный — только чтение)'; ReadOnly = $true },
+        [pscustomobject]@{ FileName = 'managed-web.txt'; Label = 'managed-web.txt (VPN-Safe и Discord-LAN, чтение)'; ReadOnly = $true },
+        [pscustomobject]@{ FileName = 'managed-direct.txt'; Label = 'managed-direct.txt (VPN-Safe и Discord-LAN, чтение)'; ReadOnly = $true },
+        [pscustomobject]@{ FileName = 'managed-direct-ip.txt'; Label = 'managed-direct-ip.txt (VPN-Safe и Discord-LAN, чтение)'; ReadOnly = $true }
+    )
+    $controls['UserListSelectorCombo'].SelectedIndex = 0
+
+    $controls['DohResolverCombo'].ItemsSource = @(
+        [pscustomobject]@{ Label = 'Авто (первый рабочий резолвер)'; Url = '' },
+        [pscustomobject]@{ Label = 'Google (https://dns.google/dns-query)'; Url = 'https://dns.google/dns-query' },
+        [pscustomobject]@{ Label = 'Cloudflare (https://cloudflare-dns.com/dns-query)'; Url = 'https://cloudflare-dns.com/dns-query' },
+        [pscustomobject]@{ Label = 'Quad9 (https://dns.quad9.net/dns-query)'; Url = 'https://dns.quad9.net/dns-query' }
+    )
+    $controls['DohResolverCombo'].SelectedIndex = 0
+
+    $controls['DohModeCombo'].ItemsSource = @(
+        [pscustomobject]@{ Label = 'Мягкий (automatic — рекомендуется)'; Mode = 'automatic' },
+        [pscustomobject]@{ Label = 'Строгий (secure — без отката)'; Mode = 'secure' }
+    )
+    $controls['DohModeCombo'].SelectedIndex = 0
+
+    # DispatcherTimer polling worker queues on UI thread
+    $timer = [Windows.Threading.DispatcherTimer]::new()
+    $timer.Interval = [TimeSpan]::FromMilliseconds(80)
+    $timer.Tag = $ctrl
+    $timer.Add_Tick({
+        $c = $this.Tag
+        if ($null -eq $c) { return }
+        $line = $null
+        while ($c.LogQueue.TryDequeue([ref]$line)) {
+            Append-GuiLogLine -Ctrl $c -Line $line
+        }
+        $ev = $null
+        while ($c.EventQueue.TryDequeue([ref]$ev)) {
+            $evType = [string](Get-GuiProp $ev 'Type' '')
+            if ($evType -eq 'Progress') {
+                $d = Get-GuiProp $ev 'Data' $null
+                $msg = [string](Get-GuiProp $d 'Message' '')
+                if ($c.ActiveWorker -and $c.ActiveWorker.TaskName -eq 'ApplyNetFixUpdate' -and (Get-GuiProp $d 'Stage' '') -eq 'Apply') {
+                    $c.ActiveWorker.AllowCancel = $false
+                    $c.Controls['HeaderCancelButton'].IsEnabled = $false
+                    $c.Controls['CancelDiagButton'].IsEnabled = $false
+                }
+                if ($msg) {
+                    $stTb = $c.Controls['OperationStatusText']
+                    if ($null -ne $stTb) { $stTb.Text = $msg }
+                }
+                continue
+            }
+
+            $worker = $c.ActiveWorker
+            if ($worker) {
+                try {
+                    $null = $worker.Ps.EndInvoke($worker.Ar)
+                } catch {
+                    $evType = 'Error'
+                    $ev = [pscustomobject]@{ Message = $_.Exception.Message }
+                }
+                try { if ($worker.Ps) { $worker.Ps.Dispose() } } catch {}
+                try { if ($worker.Rs) { $worker.Rs.Close(); $worker.Rs.Dispose() } } catch {}
+                try { if ($worker.Cts) { $worker.Cts.Dispose() } } catch {}
+                $c.ActiveWorker = $null
+            }
+
+            if ($evType -eq 'Completed') {
+                Set-GuiBusyState -Ctrl $c -Busy $false
+                if ($worker -and $worker.OnComplete) {
+                    try { & $worker.OnComplete $c (Get-GuiProp $ev 'Result' $null) } catch {
+                        Append-GuiLogLine -Ctrl $c -Line "[FAIL] Ошибка обработки результата: $($_.Exception.Message)"
+                    }
+                }
+                Refresh-GuiStatus -Ctrl $c
+            } elseif ($evType -eq 'Cancelled') {
+                Set-GuiBusyState -Ctrl $c -Busy $false -StatusText 'Операция отменена пользователем'
+                Append-GuiLogLine -Ctrl $c -Line '[WARN] Операция отменена пользователем.'
+                Refresh-GuiStatus -Ctrl $c
+            } elseif ($evType -eq 'Error') {
+                $errMsg = [string](Get-GuiProp $ev 'Message' 'Неизвестная ошибка')
+                Set-GuiBusyState -Ctrl $c -Busy $false -StatusText ("Ошибка: " + $errMsg)
+                Append-GuiLogLine -Ctrl $c -Line "[FAIL] $errMsg"
+                if ($worker -and $worker.OnError) {
+                    try { & $worker.OnError $c $errMsg } catch {}
+                } else {
+                    if (-not $c.Context.IsSandbox) {
+                        [Windows.MessageBox]::Show($c.Window, $errMsg, 'Ошибка операции', [Windows.MessageBoxButton]::OK, [Windows.MessageBoxImage]::Error) | Out-Null
+                    }
+                }
+                Refresh-GuiStatus -Ctrl $c
+            }
+        }
+        $worker = $c.ActiveWorker
+        if ($worker -and $worker.Ar.IsCompleted -and $c.EventQueue.IsEmpty) {
+            $message = 'Фоновая операция завершилась без результата. Проверьте журнал.'
+            if ($worker.Ps.Streams.Error.Count) { $message = [string]$worker.Ps.Streams.Error[0] }
+            $c.EventQueue.Enqueue([pscustomobject]@{ Type='Error'; Task=$worker.TaskName; Message=$message })
+        }
+    })
+    $ctrl.Timer = $timer
+    $timer.Start()
+
+    # Window lifecycle cleanup
+    $window.Add_Closing({
+        param($closingWindow, $closingEvent)
+        $c = $closingWindow.Tag
+        if (-not $c) { return }
+        if ($c.IsBusy) {
+            $closingEvent.Cancel = $true
+            if ($c.ActiveWorker -and $c.ActiveWorker.AllowCancel) {
+                $c.ActiveWorker.Cts.Cancel()
+                $c.Controls['OperationStatusText'].Text = 'Дождитесь завершения отмены, затем закройте окно.'
+            } else {
+                $c.Controls['OperationStatusText'].Text = 'Изменения ещё выполняются. Дождитесь завершения.'
+            }
+            return
+        }
+        if ($c.PendingTrialProfile -or $c.PendingZapretTrial) {
+            $answer = [Windows.MessageBox]::Show($closingWindow, 'Пробный запуск ещё не подтверждён. При выходе служба останется в ручном режиме. Для отката запустите OPTIONS.bat. Всё равно выйти?', 'Незавершённая проба', 'YesNo', 'Warning', 'No')
+            if ($answer -ne 'Yes') { $closingEvent.Cancel = $true; return }
+        }
+        Save-GuiListDraft $c
+        if ($c.ListDrafts.Count -and [Windows.MessageBox]::Show($closingWindow, 'Закрыть окно без сохранения правок списков?', 'Есть несохранённые изменения', 'YesNo', 'Warning', 'No') -ne 'Yes') {
+            $closingEvent.Cancel = $true
+            return
+        }
+        $c.Cleanup()
+    })
+
+    # Header buttons
+    $controls['ElevateButton'].Add_Click({
+        $c = ([Windows.Window]::GetWindow($this)).Tag
+        Invoke-GuiRestartElevated -Ctrl $c
+    })
+    $cancelHandler = {
+        $c = ([Windows.Window]::GetWindow($this)).Tag
+        if ($c.ActiveWorker -and $c.ActiveWorker.Cts) {
+            try { $c.ActiveWorker.Cts.Cancel() } catch {}
+            $stTb = $c.Controls['OperationStatusText']
+            if ($null -ne $stTb) { $stTb.Text = 'Отмена операции...' }
+        }
+    }
+    $controls['HeaderCancelButton'].Add_Click($cancelHandler)
+    $controls['CancelDiagButton'].Add_Click($cancelHandler)
+
+    # Tab 1: Service & Overview
+    $controls['RefreshStatusButton'].Add_Click({
+        $c = ([Windows.Window]::GetWindow($this)).Tag
+        Refresh-GuiStatus -Ctrl $c
+        Append-GuiLogLine -Ctrl $c -Line '[INFO] Состояние обновлено.'
+    })
+
+    $controls['InstallButton'].Add_Click({
+        $c = ([Windows.Window]::GetWindow($this)).Tag
+        if (-not (Test-GuiElevationOrPrompt -Ctrl $c)) { return }
+        $selItem = $c.Controls['ProfilesListBox'].SelectedItem
+        $chosenProf = if ($selItem) { [string]$selItem.Name } else { '' }
+        Start-GuiBackgroundTask -Ctrl $c -TaskName 'Install' -BusyMessage 'Установка / обновление службы NetFix...' -AllowCancel:$false -Arguments @{ TargetProfile = $chosenProf } -WorkScript {
+            param($ctx, $argMap, $token, $onProgress)
+            $tp = [string]$argMap['TargetProfile']
+            Install-NetFix -Context $ctx -TargetProfile $tp
+            if (-not $ctx.State -or $ctx.State.Phase -ne 'Active') { return 'Установка отменена или восстановлена исходная конфигурация.' }
+            return "Установленная версия $($ctx.State.AppVersion). Профиль $($ctx.State.Profile)."
+        } -OnComplete {
+            param($ctrl, $res)
+            Append-GuiLogLine -Ctrl $ctrl -Line "[INFO] $res"
+        }
+    })
+
+    $controls['StartServiceButton'].Add_Click({
+        $c = ([Windows.Window]::GetWindow($this)).Tag
+        if (-not (Test-GuiElevationOrPrompt -Ctrl $c)) { return }
+        Start-GuiBackgroundTask -Ctrl $c -TaskName 'StartSvc' -BusyMessage 'Запуск службы NetFix...' -AllowCancel:$false -WorkScript {
+            param($ctx, $argMap, $token, $onProgress)
+            Start-NetFixService -Context $ctx
+            return 'Служба NetFix запущена.'
+        }
+    })
+
+    $controls['StopServiceButton'].Add_Click({
+        $c = ([Windows.Window]::GetWindow($this)).Tag
+        if (-not (Test-GuiElevationOrPrompt -Ctrl $c)) { return }
+        Start-GuiBackgroundTask -Ctrl $c -TaskName 'StopSvc' -BusyMessage 'Остановка службы NetFix...' -AllowCancel:$false -WorkScript {
+            param($ctx, $argMap, $token, $onProgress)
+            Stop-NetFixService -Context $ctx
+            return 'Служба NetFix остановлена.'
+        }
+    })
+
+    $controls['RepairButton'].Add_Click({
+        $c = ([Windows.Window]::GetWindow($this)).Tag
+        Invoke-GuiActionRepair -Ctrl $c
+    })
+
+    $controls['UndoButton'].Add_Click({
+        $c = ([Windows.Window]::GetWindow($this)).Tag
+        if (-not (Test-GuiElevationOrPrompt -Ctrl $c)) { return }
+        $ans = [Windows.MessageBox]::Show($c.Window, 'Удалить службу NetFixFriendPack2 и вернуть исходное состояние служб и политик DNS?', 'Подтверждение UNDO', [Windows.MessageBoxButton]::YesNo, [Windows.MessageBoxImage]::Warning)
+        if ($ans -ne [Windows.MessageBoxResult]::Yes) { return }
+        Start-GuiBackgroundTask -Ctrl $c -TaskName 'Undo' -BusyMessage 'Выполнение отката (UNDO)...' -AllowCancel:$false -WorkScript {
+            param($ctx, $argMap, $token, $onProgress)
+            Restore-NetFix -Context $ctx
+            return 'Откат UNDO завершён.'
+        }
+    })
+
+    # Tab 2: Batch Diagnostics & Comparison
+    $controls['RunBatchDiagButton'].Add_Click({
+        $c = ([Windows.Window]::GetWindow($this)).Tag
+        $dom = [string]$c.Controls['CustomDomainTextBox'].Text
+        if ([string]::IsNullOrWhiteSpace($dom)) { $dom = 'www.youtube.com' }
+        $customDoh = [string]$c.Controls['CustomDohTextBox'].Text
+        $wsId = [string]$c.Controls['WorkshopIdTextBox'].Text
+        $incSys = [bool]$c.Controls['IncludeSystemDnsCheckBox'].IsChecked
+
+        $dohList = [Collections.Generic.List[string]]::new()
+        foreach ($r in @($c.Context.Resolvers)) { $dohList.Add([string]$r) }
+        if (-not [string]::IsNullOrWhiteSpace($customDoh)) {
+            $dohList.Add($customDoh.Trim())
+        }
+
+        Start-GuiBackgroundTask -Ctrl $c -TaskName 'BatchDiag' -BusyMessage 'Выполняется пакетная диагностика без прокси...' -AllowCancel:$true -Arguments @{
+            CustomDomain     = $dom.Trim()
+            DohUrls          = $dohList.ToArray()
+            WorkshopId       = $wsId.Trim()
+            IncludeSystemDns = $incSys
+        } -WorkScript {
+            param($ctx, $argMap, $token, $onProgress)
+            return (Invoke-BatchDiagnostics `
+                -Context $ctx `
+                -CustomDomain $argMap['CustomDomain'] `
+                -DohUrls $argMap['DohUrls'] `
+                -WorkshopId $argMap['WorkshopId'] `
+                -IncludeSystemDns:([bool]$argMap['IncludeSystemDns']) `
+                -OnProgress $onProgress `
+                -CancellationToken $token)
+        } -OnComplete {
+            param($ctrl, $snap)
+            if ($null -ne $snap) {
+                $ctrl.Controls['DiagnosticsResultsGrid'].ItemsSource = @(Get-GuiProp $snap 'Results' @())
+                $sum = Get-GuiProp $snap 'Summary' $null
+                if ($sum) {
+                    $ctrl.Controls['DiagnosticsSummaryText'].Text = "Снимок [$($snap.RunId)] ($($snap.Profile)): пройдено $($sum.PassedCount) из $($sum.TotalCount) • ср. задержка $($sum.AvgLatencyMs) мс • $($snap.ProxyStatus)"
+                }
+                Refresh-GuiSnapshots -Ctrl $ctrl
+                $hist = @(Get-GuiProp $ctrl.Context 'DiagnosticsHistory' @())
+                if ($hist.Count -ge 2) {
+                    $cmp = Compare-DiagnosticsRuns -SnapshotA $hist[$hist.Count - 2] -SnapshotB $hist[$hist.Count - 1]
+                    Show-GuiComparison -Ctrl $ctrl -Comparison $cmp -GridName 'ComparisonGrid' -SummaryName 'ComparisonSummaryText'
+                }
+            }
+        }
+    })
+
+    $controls['CompareSnapshotsButton'].Add_Click({
+        $c = ([Windows.Window]::GetWindow($this)).Tag
+        $itemA = $c.Controls['SnapshotASelector'].SelectedItem
+        $itemB = $c.Controls['SnapshotBSelector'].SelectedItem
+        if ($null -eq $itemA -or $null -eq $itemB) {
+            [Windows.MessageBox]::Show($c.Window, 'Сначала выполните хотя бы два замера (или выберите оба снимка).', 'Нет снимков', [Windows.MessageBoxButton]::OK, [Windows.MessageBoxImage]::Information) | Out-Null
+            return
+        }
+        $cmp = Compare-DiagnosticsRuns -SnapshotA $itemA.Snapshot -SnapshotB $itemB.Snapshot
+        Show-GuiComparison -Ctrl $c -Comparison $cmp -GridName 'ComparisonGrid' -SummaryName 'ComparisonSummaryText'
+    })
+
+    $ctrl.Handlers.exportComparison = {
+        param([string]$fmt, $c)
+        $cmp = $c.LastComparison
+        if ($null -eq $cmp) {
+            $itemA = $c.Controls['SnapshotASelector'].SelectedItem
+            $itemB = $c.Controls['SnapshotBSelector'].SelectedItem
+            if ($null -ne $itemA -and $null -ne $itemB) {
+                $cmp = Compare-DiagnosticsRuns -SnapshotA $itemA.Snapshot -SnapshotB $itemB.Snapshot
+                $c.LastComparison = $cmp
+            }
+        }
+        if ($null -eq $cmp) {
+            [Windows.MessageBox]::Show($c.Window, 'Нет данных сравнения для экспорта.', 'Экспорт', [Windows.MessageBoxButton]::OK, [Windows.MessageBoxImage]::Information) | Out-Null
+            return
+        }
+        if ($fmt -eq 'clipboard') {
+            $txt = Export-DiagnosticsComparison -Comparison $cmp -Format 'txt'
+            [Windows.Clipboard]::SetText($txt)
+            Append-GuiLogLine -Ctrl $c -Line '[OK] Сводка сравнения скопирована в буфер обмена.'
+            return
+        }
+        $dlg = [System.Windows.Forms.SaveFileDialog]::new()
+        $dlg.Filter = switch ($fmt) {
+            'csv'  { 'CSV (*.csv)|*.csv' }
+            'json' { 'JSON (*.json)|*.json' }
+            default { 'Текст (*.txt)|*.txt' }
+        }
+        $dlg.FileName = "netfix-comparison.$fmt"
+        if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+            [void](Export-DiagnosticsComparison -Comparison $cmp -Format $fmt -OutPath $dlg.FileName)
+            Append-GuiLogLine -Ctrl $c -Line "[OK] Сравнение сохранено: $($dlg.FileName)"
+        }
+    }
+    $controls['ExportTxtButton'].Add_Click({ $c = ([Windows.Window]::GetWindow($this)).Tag; & ($c.Handlers.exportComparison) 'txt' $c })
+    $controls['ExportCsvButton'].Add_Click({ $c = ([Windows.Window]::GetWindow($this)).Tag; & ($c.Handlers.exportComparison) 'csv' $c })
+    $controls['ExportJsonButton'].Add_Click({ $c = ([Windows.Window]::GetWindow($this)).Tag; & ($c.Handlers.exportComparison) 'json' $c })
+    $controls['CopySummaryButton'].Add_Click({ $c = ([Windows.Window]::GetWindow($this)).Tag; & ($c.Handlers.exportComparison) 'clipboard' $c })
+
+    # Tab 3: Profiles, Trial Switch, Autohostlist, User Lists & Discord UDP
+    $controls['ProfilesListBox'].Add_SelectionChanged({
+        $c = ([Windows.Window]::GetWindow($this)).Tag
+        $sel = $this.SelectedItem
+        if ($null -eq $sel) { return }
+        try {
+            $c.Controls['ProfileDetailsTextBox'].Text = Get-ProfileText -Name $sel.Name -Context $c.Context
+        } catch {
+            $c.Controls['ProfileDetailsTextBox'].Text = "Не удалось прочитать профиль $($sel.Name): $($_.Exception.Message)"
+        }
+    })
+
+    $controls['TrialGoalCombo'].Add_SelectionChanged({
+        $c = ([Windows.Window]::GetWindow($this)).Tag
+        $sel = $this.SelectedItem
+        if ($null -ne $sel -and $sel.Uri) {
+            $c.Controls['TrialCustomUriTextBox'].Text = $sel.Uri
+        }
+    })
+
+    $controls['TrialSwitchButton'].Add_Click({
+        $c = ([Windows.Window]::GetWindow($this)).Tag
+        if (-not (Test-GuiElevationOrPrompt -Ctrl $c)) { return }
+        $sel = $c.Controls['ProfilesListBox'].SelectedItem
+        if ($null -eq $sel) { return }
+        $uriTxt = [string]$c.Controls['TrialCustomUriTextBox'].Text
+        $targetUri = $null
+        if (-not [string]::IsNullOrWhiteSpace($uriTxt)) {
+            try { $targetUri = [uri]$uriTxt.Trim(); Assert-DiagUri $targetUri $c.Context } catch {
+                [Windows.MessageBox]::Show($c.Window, 'Укажите HTTPS-адрес без логина и пароля.', 'Пробное переключение', [Windows.MessageBoxButton]::OK, [Windows.MessageBoxImage]::Warning) | Out-Null
+                return
+            }
+        }
+        Start-GuiBackgroundTask -Ctrl $c -TaskName 'TrialProfile' -BusyMessage "Пробное переключение на $($sel.Name)..." -AllowCancel:$true -Arguments @{
+            TargetProfile = [string]$sel.Name
+            TargetUri     = $targetUri
+        } -WorkScript {
+            param($ctx, $argMap, $token, $onProgress)
+            return (Invoke-TrialProfileSwitch -Context $ctx -TargetProfile $argMap['TargetProfile'] -TargetUri $argMap['TargetUri'] -HoldForUserDecision -CancellationToken $token -OnProgress $onProgress)
+        } -OnComplete {
+            param($ctrl, $res)
+            if ($null -eq $res) { return }
+            $ctrl.Controls['TrialStatusText'].Text = [string](Get-GuiProp $res 'Reason' '')
+            if ($res.Comparison) {
+                Show-GuiComparison -Ctrl $ctrl -Comparison $res.Comparison -GridName 'ComparisonGrid' -SummaryName 'ComparisonSummaryText'
+            }
+            if ($res.Outcome -eq 'PendingDecision') {
+                $ctrl.PendingTrialProfile = $true
+                Set-GuiBusyState -Ctrl $ctrl -Busy $false
+            } else {
+                $ctrl.PendingTrialProfile = $false
+                Set-GuiBusyState -Ctrl $ctrl -Busy $false
+            }
+        }
+    })
+
+    $controls['QuickSwitchButton'].Add_Click({
+        $c = ([Windows.Window]::GetWindow($this)).Tag
+        if (-not (Test-GuiElevationOrPrompt -Ctrl $c)) { return }
+        $sel = $c.Controls['ProfilesListBox'].SelectedItem
+        if ($null -eq $sel) { return }
+        if ([Windows.MessageBox]::Show($c.Window, "Применить профиль $($sel.Name) сразу, без сетевых замеров? Служба перезапустится.", 'Смена профиля', 'YesNo', 'Question', 'No') -ne 'Yes') { return }
+        Start-GuiBackgroundTask -Ctrl $c -TaskName 'QuickSwitch' -BusyMessage "Переключение профиля на $($sel.Name)..." -AllowCancel:$false -Arguments @{
+            TargetProfile = [string]$sel.Name
+        } -WorkScript {
+            param($ctx, $argMap, $token, $onProgress)
+            Switch-Profile -Name $argMap['TargetProfile'] -SkipTrial -ConfirmDecision $true -Context $ctx
+            return "Профиль $($argMap['TargetProfile']) применён."
+        } -OnComplete {
+            param($ctrl, $res)
+            $ctrl.Controls['TrialStatusText'].Text = [string]$res
+        }
+    })
+
+    $controls['ConfirmTrialProfileButton'].Add_Click({
+        $c = ([Windows.Window]::GetWindow($this)).Tag
+        if (-not (Test-GuiElevationOrPrompt -Ctrl $c)) { return }
+        Start-GuiBackgroundTask -Ctrl $c -TaskName 'ConfirmProfile' -BusyMessage 'Сохранение пробного профиля...' -AllowCancel:$false -WorkScript {
+            param($ctx, $argMap, $token, $onProgress)
+            return (Confirm-TrialProfileSwitch -Context $ctx -ExpectedTrialId $argMap.ExpectedTrialId)
+        } -OnComplete {
+            param($ctrl, $res)
+            $ctrl.PendingTrialProfile = $false
+            $ctrl.Controls['TrialStatusText'].Text = "Профиль $($res.Profile) подтверждён и сохранён."
+            Set-GuiBusyState -Ctrl $ctrl -Busy $false
+        }
+    })
+
+    $controls['RollbackTrialProfileButton'].Add_Click({
+        $c = ([Windows.Window]::GetWindow($this)).Tag
+        if (-not (Test-GuiElevationOrPrompt -Ctrl $c)) { return }
+        Start-GuiBackgroundTask -Ctrl $c -TaskName 'RollbackProfile' -BusyMessage 'Откат на предыдущий профиль...' -AllowCancel:$false -WorkScript {
+            param($ctx, $argMap, $token, $onProgress)
+            return (Rollback-TrialProfileSwitch -Context $ctx -ExpectedTrialId $argMap.ExpectedTrialId -Reason 'Отклонено пользователем в GUI')
+        } -OnComplete {
+            param($ctrl, $res)
+            $ctrl.PendingTrialProfile = $false
+            $ctrl.Controls['TrialStatusText'].Text = "Выполнен откат на профиль $($res.Profile)."
+            Set-GuiBusyState -Ctrl $ctrl -Busy $false
+        }
+    })
+
+    $controls['AutoHostlistToggleButton'].Add_Click({
+        $c = ([Windows.Window]::GetWindow($this)).Tag
+        if (-not (Test-GuiElevationOrPrompt -Ctrl $c)) { return }
+        $target = -not [bool](Get-GuiProp $c.LastStatus 'AutoHostlist' $false)
+        Start-GuiBackgroundTask -Ctrl $c -TaskName 'ToggleAhl' -BusyMessage 'Переключение autohostlist...' -AllowCancel:$false -Arguments @{ Enabled = $target } -WorkScript {
+            param($ctx, $argMap, $token, $onProgress)
+            Set-AutoHostlist -Enabled ([bool]$argMap['Enabled']) -Context $ctx
+        }
+    })
+
+    $controls['ClearAutoHostlistButton'].Add_Click({
+        $c = ([Windows.Window]::GetWindow($this)).Tag
+        if (-not (Test-GuiElevationOrPrompt -Ctrl $c)) { return }
+        if ([Windows.MessageBox]::Show($c.Window, 'Очистить автосписок доменов?', 'Очистка списка', 'YesNo', 'Warning', 'No') -ne 'Yes') { return }
+        Start-GuiBackgroundTask -Ctrl $c -TaskName 'ClearAhl' -BusyMessage 'Очистка autohostlist...' -AllowCancel:$false -WorkScript {
+            param($ctx, $argMap, $token, $onProgress)
+            Clear-AutoHostlist -RestartServiceIfActive -Context $ctx
+        }
+    })
+
+    $controls['MoveToExcludeButton'].Add_Click({
+        $c = ([Windows.Window]::GetWindow($this)).Tag
+        $dom = [string]$c.Controls['AutoHostlistListBox'].SelectedItem
+        if (-not $dom) {
+            [Windows.MessageBox]::Show($c.Window, 'Выберите домен в списке autohostlist.', 'Исключение', [Windows.MessageBoxButton]::OK, [Windows.MessageBoxImage]::Information) | Out-Null
+            return
+        }
+        if (-not (Test-GuiElevationOrPrompt -Ctrl $c)) { return }
+        Start-GuiBackgroundTask -Ctrl $c -TaskName 'MoveExclude' -BusyMessage "Исключение домена $dom..." -AllowCancel:$false -Arguments @{ Domain = $dom } -WorkScript {
+            param($ctx, $argMap, $token, $onProgress)
+            Remove-DomainFromAutoHostlist -Domain $argMap['Domain'] -AddToExclude -RestartServiceIfActive -Context $ctx
+        }
+    })
+
+    $controls['AddToGeneralButton'].Add_Click({
+        $c = ([Windows.Window]::GetWindow($this)).Tag
+        $rawDom = [string]$c.Controls['AddToGeneralDomainTextBox'].Text
+        if ([string]::IsNullOrWhiteSpace($rawDom)) { return }
+        if (-not (Test-GuiElevationOrPrompt -Ctrl $c)) { return }
+        Start-GuiBackgroundTask -Ctrl $c -TaskName 'AddGeneral' -BusyMessage "Добавление $rawDom в обход..." -AllowCancel:$false -Arguments @{ Domain = $rawDom.Trim() } -WorkScript {
+            param($ctx, $argMap, $token, $onProgress)
+            $d = Test-NetFixHostName $argMap['Domain']
+            $added = Add-DomainToUserList -ListFileName 'list-general-user.txt' -Domain $d -RestartServiceIfActive -Context $ctx
+            if ($added) { return "Домен $d добавлен в list-general-user.txt." }
+            return "Домен $d уже был в списке."
+        } -OnComplete {
+            param($ctrl, $dom)
+            $ctrl.Controls['AddToGeneralDomainTextBox'].Text = ''
+            Append-GuiLogLine -Ctrl $ctrl -Line "[INFO] $dom"
+        }
+    })
+
+    $controls['UserListSelectorCombo'].Add_SelectionChanged({
+        $c = ([Windows.Window]::GetWindow($this)).Tag
+        if ($null -ne $c) { Refresh-GuiUserListEditor -Ctrl $c }
+    })
+
+    $controls['ReloadListButton'].Add_Click({
+        $c = ([Windows.Window]::GetWindow($this)).Tag
+        Save-GuiListDraft $c
+        $name = $c.Controls['UserListSelectorCombo'].SelectedItem.FileName
+        if ($c.ListDrafts.ContainsKey($name) -and [Windows.MessageBox]::Show($c.Window, 'Отбросить черновик этого списка и прочитать файл с диска?', 'Перечитать список', 'YesNo', 'Warning', 'No') -ne 'Yes') { return }
+        $c.ListDrafts.Remove($name)
+        $c.EditorFile = ''
+        Refresh-GuiUserListEditor $c
+    })
+
+    $controls['SaveUserListButton'].Add_Click({
+        $c = ([Windows.Window]::GetWindow($this)).Tag
+        $sel = $c.Controls['UserListSelectorCombo'].SelectedItem
+        if ($null -eq $sel -or $sel.ReadOnly -or $c.Controls['UserListEditorTextBox'].IsReadOnly -or -not $c.EditorHash) { return }
+        if (-not (Test-GuiElevationOrPrompt -Ctrl $c)) { return }
+        $lines = @($c.Controls['UserListEditorTextBox'].Text -split '\r?\n')
+        Start-GuiBackgroundTask -Ctrl $c -TaskName 'SaveList' -BusyMessage "Сохранение $($sel.FileName)..." -AllowCancel:$false -Arguments @{
+            FileName = [string]$sel.FileName
+            Lines    = $lines
+            ExpectedHash = $c.EditorHash
+        } -WorkScript {
+            param($ctx, $argMap, $token, $onProgress)
+            $cnt = Save-UserList -ListFileName $argMap['FileName'] -Lines $argMap['Lines'] -ExpectedHash $argMap.ExpectedHash -RestartServiceIfActive -Context $ctx
+            return $cnt
+        } -OnComplete {
+            param($ctrl, $cnt)
+            $ctrl.ListDrafts.Remove($ctrl.EditorFile)
+            $ctrl.EditorFile = ''
+            Append-GuiLogLine -Ctrl $ctrl -Line "[OK] Список сохранён (записей: $cnt)."
+        }
+    })
+
+    $controls['ApplyDiscordTemplateButton'].Add_Click({
+        $c = ([Windows.Window]::GetWindow($this)).Tag
+        $sel = $c.Controls['DiscordTemplatesCombo'].SelectedItem
+        if ($null -eq $sel) { return }
+        if (-not (Test-GuiElevationOrPrompt -Ctrl $c)) { return }
+        Start-GuiBackgroundTask -Ctrl $c -TaskName 'DiscordTpl' -BusyMessage "Применение шаблона Discord UDP ($($sel.Label))..." -AllowCancel:$false -Arguments @{ Key = [string]$sel.Key } -WorkScript {
+            param($ctx, $argMap, $token, $onProgress)
+            Set-DiscordUdpTemplate -TemplateKey $argMap['Key'] -NoConfirm -Context $ctx
+        }
+    })
+
+    # Tab 4: Browser DoH
+    $controls['CheckDohResolversButton'].Add_Click({
+        $c = ([Windows.Window]::GetWindow($this)).Tag
+        Start-GuiBackgroundTask -Ctrl $c -TaskName 'CheckDoh' -BusyMessage 'Проверка DoH-резолверов...' -AllowCancel:$true -WorkScript {
+            param($ctx, $argMap, $token, $onProgress)
+            return @(Test-DnsServerSet -Context $ctx -DohUrls $ctx.Resolvers -UdpServers @() -CancellationToken $token)
+        } -OnComplete {
+            param($ctrl, $res)
+            $ctrl.Controls['DohAvailabilityGrid'].ItemsSource = @($res)
+        }
+    })
+
+    $ctrl.Handlers.applyDohHandler = {
+        param([string]$browser, $c)
+        if (-not (Test-GuiElevationOrPrompt -Ctrl $c)) { return }
+        $resSel = $c.Controls['DohResolverCombo'].SelectedItem
+        $modeSel = $c.Controls['DohModeCombo'].SelectedItem
+        $resUrl = if ($resSel) { [string]$resSel.Url } else { '' }
+        $modeVal = if ($modeSel) { [string]$modeSel.Mode } else { 'automatic' }
+        if ($modeVal -eq 'secure' -and [Windows.MessageBox]::Show($c.Window, "При недоступности DoH сайты в $browser могут перестать открываться. Включить строгий режим?", 'Защищённый DNS', 'YesNo', 'Warning', 'No') -ne 'Yes') { return }
+        Start-GuiBackgroundTask -Ctrl $c -TaskName ("Doh_$browser") -BusyMessage "Применение DoH для $browser..." -AllowCancel:$false -Arguments @{
+            Browser  = $browser
+            Mode     = $modeVal
+            Resolver = $resUrl
+        } -WorkScript {
+            param($ctx, $argMap, $token, $onProgress)
+            Set-NetFixBrowser -Browser $argMap['Browser'] -Mode $argMap['Mode'] -Resolver $argMap['Resolver'] -SkipConfirm -Context $ctx
+        }
+    }
+    $controls['ApplyChromeDohButton'].Add_Click({ $c = ([Windows.Window]::GetWindow($this)).Tag; & ($c.Handlers.applyDohHandler) 'Chrome' $c })
+    $controls['ApplyFirefoxDohButton'].Add_Click({ $c = ([Windows.Window]::GetWindow($this)).Tag; & ($c.Handlers.applyDohHandler) 'Firefox' $c })
+
+    $ctrl.Handlers.undoDohHandler = {
+        param([string]$only, $c)
+        if (-not (Test-GuiElevationOrPrompt -Ctrl $c)) { return }
+        Start-GuiBackgroundTask -Ctrl $c -TaskName ("UndoDoh_$only") -BusyMessage 'Отключение DoH-политик NetFix...' -AllowCancel:$false -Arguments @{ Only = $only } -WorkScript {
+            param($ctx, $argMap, $token, $onProgress)
+            Undo-Policies -Only $argMap['Only'] -Context $ctx
+            return 'Политики DoH отключены.'
+        }
+    }
+    $controls['UndoChromeDohButton'].Add_Click({ $c = ([Windows.Window]::GetWindow($this)).Tag; & ($c.Handlers.undoDohHandler) 'Chrome' $c })
+    $controls['UndoFirefoxDohButton'].Add_Click({ $c = ([Windows.Window]::GetWindow($this)).Tag; & ($c.Handlers.undoDohHandler) 'Firefox' $c })
+    $controls['UndoAllDohButton'].Add_Click({ $c = ([Windows.Window]::GetWindow($this)).Tag; & ($c.Handlers.undoDohHandler) '' $c })
+
+    # Tab 5: Updates & Zapret Drop-In
+    $controls['CheckNetFixUpdateButton'].Add_Click({
+        $c = ([Windows.Window]::GetWindow($this)).Tag
+        Start-GuiBackgroundTask -Ctrl $c -TaskName 'CheckUpdate' -BusyMessage 'Проверка обновлений NetFix (без VPN)...' -AllowCancel:$true -WorkScript {
+            param($ctx, $argMap, $token, $onProgress)
+            return (Invoke-NoVpnNetFixUpdate -Context $ctx -CheckOnly -OnProgress $onProgress -CancellationToken $token)
+        } -OnComplete {
+            param($ctrl, $res)
+            $tb = $ctrl.Controls['NetFixUpdateStatusText']
+            if ($res.Mode -eq 'NoRepo') {
+                $tb.Text = $res.Message
+            } elseif ($res.UpToDate) {
+                $tb.Text = "Установлена актуальная версия $($res.CurrentVersion) (последний релиз: $($res.Version))."
+            } else {
+                $tb.Text = "Доступна новая версия $($res.Version) ($($res.Tag)). $($res.Notes)"
+            }
+        }
+    })
+
+    $controls['UpdateNetFixButton'].Add_Click({
+        $c = ([Windows.Window]::GetWindow($this)).Tag
+        $hasActive = ($null -ne $c.Context.State -and $c.Context.State.Phase -eq 'Active')
+        if ($hasActive -and -not (Test-GuiElevationOrPrompt -Ctrl $c)) { return }
+        Start-GuiBackgroundTask -Ctrl $c -TaskName 'ApplyNetFixUpdate' -BusyMessage 'Скачивание и проверка обновления без VPN (codeload.github.com)...' -AllowCancel:$true -WorkScript {
+            param($ctx, $argMap, $token, $onProgress)
+            $res = Invoke-NoVpnNetFixUpdate -Context $ctx -NoConfirm -OnProgress $onProgress -CancellationToken $token
+            if ($res.Mode -eq 'PendingApply' -and $res.PendingUpdateExec) {
+                $rc = Invoke-PendingNetFixUpdate -Context $ctx -GuiPrompt -CancellationToken $token -OnProgress $onProgress
+                if ($rc -eq 4) { return [pscustomobject]@{ Ok=$false; Mode='Cancelled'; UpToDate=$false; Message='Обновление отменено.' } }
+            }
+            return $res
+        } -OnComplete {
+            param($ctrl, $res)
+            $tb = $ctrl.Controls['NetFixUpdateStatusText']
+            if ($res.UpToDate) {
+                $tb.Text = "Установлена актуальная версия $($res.CurrentVersion)."
+            } elseif ($res.Mode -eq 'StagedNoInstall') {
+                $tb.Text = "Новая версия $($res.Version) проверена и распакована в $($res.ReadyDir)."
+            } elseif ($res.Ok) {
+                $tb.Text = "Установлена версия $($res.Version). Перезапустите GUI из обновлённой папки."
+            } else {
+                $tb.Text = [string](Get-GuiProp $res 'Message' 'Обновление завершено.')
+            }
+        }
+    })
+
+    $controls['DownloadFlowsealButton'].Add_Click({
+        $c = ([Windows.Window]::GetWindow($this)).Tag
+        $allowFallback = [bool]$c.Controls['AllowFlowsealAssetCheckBox'].IsChecked
+        Start-GuiBackgroundTask -Ctrl $c -TaskName 'FlowsealDl' -BusyMessage 'Загрузка последнего релиза Flowseal...' -AllowCancel:$true -Arguments @{ AllowFallback = $allowFallback } -WorkScript {
+            param($ctx, $argMap, $token, $onProgress)
+            return (Get-FlowsealUpstreamRelease -Context $ctx -PreferCodeload:$true -AllowReleaseAssetFallback:([bool]$argMap['AllowFallback']) -OnProgress $onProgress -CancellationToken $token)
+        } -OnComplete {
+            param($ctrl, $res)
+            $ctrl.Controls['FlowsealStatusText'].Text = "Загружен релиз Flowseal $($res.Tag) ($($res.Source)) -> $($res.CandidateDir)"
+            $ctrl.Controls['ZapretPathTextBox'].Text = [string]$res.CandidateDir
+        }
+    })
+
+    $controls['BrowseZapretFolderButton'].Add_Click({
+        $c = ([Windows.Window]::GetWindow($this)).Tag
+        $dlg = [System.Windows.Forms.FolderBrowserDialog]::new()
+        $dlg.Description = 'Выберите папку с zapret2 (с bin\winws2.exe или саму папку bin\)'
+        if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+            $c.Controls['ZapretPathTextBox'].Text = $dlg.SelectedPath
+        }
+    })
+
+    $controls['BrowseZapretZipButton'].Add_Click({
+        $c = ([Windows.Window]::GetWindow($this)).Tag
+        $dlg = [System.Windows.Forms.OpenFileDialog]::new()
+        $dlg.Filter = 'ZIP-архивы (*.zip)|*.zip|Все файлы (*.*)|*.*'
+        $dlg.Title = 'Выберите ZIP-архив с zapret2 или NetFix'
+        if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+            $c.Controls['ZapretPathTextBox'].Text = $dlg.FileName
+        }
+    })
+
+    $ctrl.Handlers.runZapretDropIn = {
+        param([string]$kind, [string]$srcPath, $c)
+        $hasActive = ($null -ne $c.Context.State -and $c.Context.State.Phase -eq 'Active')
+        if ($hasActive -and -not (Test-GuiElevationOrPrompt -Ctrl $c)) { return }
+        $notice = 'Проверка запустит winws2.exe, библиотеки и Lua из выбранного источника с правами этого окна. Подпись WinDivert относится только к драйверу. Продолжить, если вы доверяете всему пакету?'
+        if ($hasActive) { $notice += ' Будут запущены сетевые проверки до и после смены службы.' }
+        if ([Windows.MessageBox]::Show($c.Window, $notice, 'Пробный запуск движка', 'YesNo', 'Warning', 'No') -ne 'Yes') { return }
+        $allowFallback = [bool]$c.Controls['AllowFlowsealAssetCheckBox'].IsChecked
+        Start-GuiBackgroundTask -Ctrl $c -TaskName 'ZapretDropIn' -BusyMessage 'Импорт, проверка и сравнительное тестирование нового zapret...' -AllowCancel:$true -Arguments @{
+            SourceKind    = $kind
+            SourcePath    = $srcPath
+            AllowFallback = $allowFallback
+        } -WorkScript {
+            param($ctx, $argMap, $token, $onProgress)
+            $cand = Import-ZapretCandidate -Context $ctx -SourceKind $argMap['SourceKind'] -SourcePath $argMap['SourcePath'] -PreferCodeload:$true -AllowReleaseAssetFallback:([bool]$argMap['AllowFallback']) -OnProgress $onProgress -CancellationToken $token
+            $sw = Switch-ZapretEngineWithTest -Context $ctx -Candidate $cand -OnProgress $onProgress -CancellationToken $token
+            return $sw
+        } -OnComplete {
+            param($ctrl, $sw)
+            if ($null -eq $sw) { return }
+            if ($sw.Mode -eq 'ActiveTrial') {
+                $ctrl.PendingZapretTrial = $true
+                $ctrl.Controls['ZapretTrialStatusText'].Text = "Новый движок zapret запущен в пробном режиме (профиль $($sw.TargetProfile)). Проверьте результаты и выберите: Оставить или Откатить."
+                if ($sw.Comparison) {
+                    Show-GuiComparison -Ctrl $ctrl -Comparison $sw.Comparison -GridName 'ZapretComparisonGrid' -SummaryName 'ComparisonSummaryText'
+                    Show-GuiComparison -Ctrl $ctrl -Comparison $sw.Comparison -GridName 'ComparisonGrid' -SummaryName 'ComparisonSummaryText'
+                }
+                Set-GuiBusyState -Ctrl $ctrl -Busy $false
+            } else {
+                $ctrl.PendingZapretTrial = $false
+                $ctrl.Controls['ZapretTrialStatusText'].Text = "Проверка пройдена. Копия в $($sw.StagedDir). INSTALL.bat ставит штатный движок. После установки выберите эту папку для пробы."
+                Set-GuiBusyState -Ctrl $ctrl -Busy $false
+            }
+        }
+    }
+
+    $controls['DropInNetFixReleaseButton'].Add_Click({
+        $c = ([Windows.Window]::GetWindow($this)).Tag
+        & ($c.Handlers.runZapretDropIn) 'NetFixRelease' '' $c
+    })
+    $controls['DropInFlowsealReleaseButton'].Add_Click({
+        $c = ([Windows.Window]::GetWindow($this)).Tag
+        & ($c.Handlers.runZapretDropIn) 'FlowsealRelease' '' $c
+    })
+    $controls['TestAndSwitchZapretButton'].Add_Click({
+        $c = ([Windows.Window]::GetWindow($this)).Tag
+        $p = [string]$c.Controls['ZapretPathTextBox'].Text
+        if ([string]::IsNullOrWhiteSpace($p)) {
+            [Windows.MessageBox]::Show($c.Window, 'Укажите локальную папку или .zip архив zapret.', 'Источник не выбран', [Windows.MessageBoxButton]::OK, [Windows.MessageBoxImage]::Information) | Out-Null
+            return
+        }
+        & ($c.Handlers.runZapretDropIn) 'Auto' $p.Trim() $c
+    })
+
+    $controls['ConfirmZapretButton'].Add_Click({
+        $c = ([Windows.Window]::GetWindow($this)).Tag
+        if (-not (Test-GuiElevationOrPrompt -Ctrl $c)) { return }
+        Start-GuiBackgroundTask -Ctrl $c -TaskName 'ConfirmZapret' -BusyMessage 'Закрепление нового движка zapret...' -AllowCancel:$false -WorkScript {
+            param($ctx, $argMap, $token, $onProgress)
+            return (Confirm-ZapretEngine -Context $ctx -ExpectedRunId $argMap.ExpectedRunId)
+        } -OnComplete {
+            param($ctrl, $res)
+            $ctrl.PendingZapretTrial = $false
+            $ctrl.Controls['ZapretTrialStatusText'].Text = "Новый движок zapret подтверждён ($($res.Profile))."
+            Set-GuiBusyState -Ctrl $ctrl -Busy $false
+        }
+    })
+
+    $controls['RollbackZapretButton'].Add_Click({
+        $c = ([Windows.Window]::GetWindow($this)).Tag
+        if (-not (Test-GuiElevationOrPrompt -Ctrl $c)) { return }
+        Start-GuiBackgroundTask -Ctrl $c -TaskName 'RollbackZapret' -BusyMessage 'Откат к прежнему движку zapret...' -AllowCancel:$false -WorkScript {
+            param($ctx, $argMap, $token, $onProgress)
+            return (Restore-PreviousZapretEngine -Context $ctx -ExpectedRunId $argMap.ExpectedRunId)
+        } -OnComplete {
+            param($ctrl, $res)
+            $ctrl.PendingZapretTrial = $false
+            $ctrl.Controls['ZapretTrialStatusText'].Text = "Выполнен откат к прежнему движку zapret ($($res.Profile))."
+            Set-GuiBusyState -Ctrl $ctrl -Busy $false
+        }
+    })
+
+    # Tab 6: Log
+    $controls['ClearLogButton'].Add_Click({
+        $c = ([Windows.Window]::GetWindow($this)).Tag
+        $c.LogLines.Clear()
+        $c.Controls['LogTextBox'].Clear()
+    })
+    $controls['CopyLogButton'].Add_Click({
+        $c = ([Windows.Window]::GetWindow($this)).Tag
+        [Windows.Clipboard]::SetText($c.Controls['LogTextBox'].Text)
+    })
+    $controls['SaveLogButton'].Add_Click({
+        $c = ([Windows.Window]::GetWindow($this)).Tag
+        $dlg = [System.Windows.Forms.SaveFileDialog]::new()
+        $dlg.Filter = 'Журнал (*.log;*.txt)|*.log;*.txt'
+        $dlg.FileName = 'netfix-gui.log'
+        if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+            [IO.File]::WriteAllText($dlg.FileName, $c.Controls['LogTextBox'].Text, [Text.UTF8Encoding]::new($true))
+            Append-GuiLogLine -Ctrl $c -Line "[OK] Журнал сохранён: $($dlg.FileName)"
+        }
+    })
+
+    # Initial population
+    Refresh-GuiStatus -Ctrl $ctrl
+
+    return $window
+}
+
+function Start-NetFixGui {
+    [CmdletBinding()]
+    param([psobject]$Context = $null)
+
+    if ([Threading.Thread]::CurrentThread.ApartmentState -ne [Threading.ApartmentState]::STA) {
+        $psExe = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
+        $entryScript = Join-Path $script:GuiModuleDir 'NetFix.ps1'
+        $arguments = '-NoLogo -NoProfile -STA -ExecutionPolicy Bypass -File "' + $entryScript + '" -Action Gui'
+        if ($Context -and $Context.Offline) { $arguments += ' -Offline' }
+        $p = Start-Process -FilePath $psExe -ArgumentList $arguments -PassThru -Wait
+        if ($p.ExitCode -ne 0) {
+            throw "Графический интерфейс завершился с кодом $($p.ExitCode)."
+        }
+        return
+    }
+
+    $win = New-NetFixGuiWindow -Context $Context
+    try {
+        [void]$win.ShowDialog()
+    } finally {
+        if ($win.Tag -and $win.Tag.PSObject.Methods['Cleanup']) {
+            $win.Tag.Cleanup()
+        }
+    }
+}
+
+if ($MyInvocation.InvocationName -ne '.') {
+    Ensure-GuiDependencies
+    Start-NetFixGui
+}
