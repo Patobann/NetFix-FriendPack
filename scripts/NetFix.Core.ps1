@@ -3,7 +3,7 @@ Set-StrictMode -Version Latest
 
 $script:Utf8 = [Text.UTF8Encoding]::new($false)
 $script:Utf8Bom = [Text.UTF8Encoding]::new($true)
-$script:NetFixDefaultAppVersion = '2.1.6'
+$script:NetFixDefaultAppVersion = '2.1.7'
 $script:NetFixDefaultResolvers = @(
     'https://dns.google/dns-query',
     'https://cloudflare-dns.com/dns-query',
@@ -797,6 +797,55 @@ function Test-NetFixProtectedDir {
     return $p
 }
 
+function Get-NetFixLegacyDirectPair {
+    param($Context, [string]$RunDir)
+    if (-not $RunDir -or -not $Context -or -not $Context.State -or
+        -not $Context.State.PSObject.Properties['AppVersion'] -or $Context.State.AppVersion -cne '2.1.6' -or
+        [IO.Path]::GetFileName($RunDir) -cne $Context.State.Id) { return }
+    # Исключительно для активного снимка известного пилота 2.1.6. Новые копии проверяются штатно.
+    $pair = [ordered]@{}
+    foreach ($rel in @('lists\managed-direct.txt','lists\managed-direct-ip.txt')) {
+        $path = Join-Path $RunDir $rel
+        Assert-PlainPath $path
+        if (-not [IO.File]::Exists($path) -or (Get-Item -LiteralPath $path).Length -gt 64KB) { return }
+        $pair[$rel] = Get-FileSha256 $path
+    }
+    $id = Get-NetFixBytesHash ([Text.Encoding]::ASCII.GetBytes($pair.Values -join '|'))
+    if ($id -ceq '40626ccc800b87a3af385972058017ce68cda21b3c0e1087768d8ecfae7e5c33') { return $pair }
+}
+
+function Merge-NetFixLegacyExclusionList {
+    param([string]$Source, [string]$PublicRoot, $Hashes, $Lists)
+    # Переносим только дополнительные записи. Личные адреса остаются локальными.
+    $utf8 = [Text.UTF8Encoding]::new($false,$true)
+    foreach ($rel in $Hashes.Keys) {
+        $old = Join-Path $Source $rel
+        $public = Join-Path $PublicRoot $rel
+        $name = if ($rel -like '*-ip.txt') { 'ipset-exclude-user.txt' } else { 'list-exclude-user.txt' }
+        Assert-PlainPath $old
+        Assert-PlainPath $public
+        $original = [IO.File]::ReadAllBytes($old)
+        if ((Get-NetFixBytesHash $original) -cne $Hashes[$rel]) { throw 'Списки пилота изменились. Повторите проверку.' }
+        Test-NetFixFileHash $public $script:NetFixDefaultFiles[$rel]
+        $text = $utf8.GetString($Lists[$name])
+        $known = @{}
+        foreach ($line in @([IO.File]::ReadAllLines($public,$utf8)) + @($text -split '\r?\n')) {
+            $value = ($line.TrimStart([char]0xFEFF) -replace '#.*$','').Trim()
+            if ($value) { $known[$value] = $true }
+        }
+        foreach ($line in ($utf8.GetString($original).TrimStart([char]0xFEFF) -split '\r?\n')) {
+            $value = ($line -replace '#.*$','').Trim()
+            if (-not $value -or $known.ContainsKey($value)) { continue }
+            Assert-NetFixListLine $name $value
+            if ($text -and -not $text.EndsWith("`n")) { $text += "`r`n" }
+            $text += "$value`r`n"
+            $known[$value] = $true
+        }
+        $Lists[$name] = $utf8.GetBytes($text)
+        Assert-NetFixBackupList $name $Lists[$name]
+    }
+}
+
 function Get-RunFileManifest {
     param(
         [psobject]$Context = $null,
@@ -848,6 +897,10 @@ function Get-RunFileManifest {
             continue
         }
         $copy[$k] = ([string]$ctx.Files[$k]).ToLowerInvariant()
+    }
+    if ($version -eq '2.1.6') {
+        $legacy = Get-NetFixLegacyDirectPair $ctx $RunDir
+        if ($legacy) { foreach ($key in $legacy.Keys) { $copy[$key] = $legacy[$key] } }
     }
     return $copy
 }
@@ -1165,10 +1218,12 @@ function Assert-NetFixSafeProfile {
         "profiles\$Name.conf", 'lists\managed-direct-ip.txt',
         'lists\managed-direct.txt', 'lists\managed-web.txt'
     )
+    $legacy = Get-NetFixLegacyDirectPair $Context $Base
     foreach ($rel in $files) {
         $item = Join-Path $Base $rel
         Assert-PlainPath $item
         $hash = if ($rel -eq 'profiles\Discord-LAN.conf') { Get-NetFixDiscordProfileHash $Context $Base }
+                elseif ($legacy -and $legacy.Contains($rel)) { $legacy[$rel] }
                 else { $script:NetFixDefaultFiles[$rel] }
         Test-NetFixFileHash -Path $item -Expected $hash
     }
@@ -3336,10 +3391,218 @@ function Sync-PackFolder {
     }
 }
 
-function Apply-NetFixUpdate {
-    param([psobject]$Context = $null)
+function Get-NetFixBytesHash {
+    param([byte[]]$Bytes)
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try { return [BitConverter]::ToString($hash.ComputeHash($Bytes)).Replace('-','').ToLowerInvariant() }
+    finally { $hash.Dispose() }
+}
+
+# Содержимое резервной копии ограничено данными. Имена, пути и шаблоны задаёт установленный движок.
+function Get-NetFixBackupListName {
+    return @('list-custom-user.txt','list-general-user.txt','list-exclude-user.txt','ipset-exclude-user.txt','autohostlist.txt')
+}
+
+function Assert-NetFixBackupList {
+    param([string]$Name, [byte[]]$Bytes)
+    if ($Bytes.Length -gt 2MB -or ($Name -ne 'autohostlist.txt' -and -not $Bytes.Length)) { throw "Неверный размер списка $Name." }
+    $text = [Text.UTF8Encoding]::new($false,$true).GetString($Bytes)
+    if ($text.StartsWith([string][char]0xFEFF, [StringComparison]::Ordinal)) { $text = $text.Substring(1) }
+    $reader = [IO.StringReader]::new($text)
+    $i = 0
+    try {
+        while ($null -ne ($line = $reader.ReadLine())) {
+            $i++
+            if ($line.Length -gt 8192) { throw 'Слишком длинная запись.' }
+            Assert-NetFixListLine $Name $line
+        }
+    } catch { throw "Копия содержит неверную запись. Файл $Name, строка $i." }
+    finally { $reader.Dispose() }
+}
+
+function Resolve-NetFixBackupPath {
+    param([string]$Path)
+    if ($Path -notmatch '^[a-z]:\\' -or $Path.Substring(2) -match '[:\x00-\x1f]' -or $Path -notmatch '\.zip\z') {
+        throw 'Для настроек выберите ZIP на локальном диске.'
+    }
+    $file = [IO.Path]::GetFullPath($Path)
+    if ([IO.DriveInfo]::new([IO.Path]::GetPathRoot($file)).DriveType -eq 'Network') { throw 'Сетевые диски для копий не поддерживаются.' }
+    Assert-PlainPath $file
+    return $file
+}
+
+function Get-NetFixSettingsFileMap {
+    param([string]$RunDir)
+    $files = [ordered]@{}
+    foreach ($name in (Get-NetFixBackupListName)) {
+        $path = Join-Path $RunDir "lists\$name"
+        Assert-PlainPath $path
+        if ($name -eq 'autohostlist.txt' -and -not [IO.File]::Exists($path)) { $files[$name] = [byte[]]@(); continue }
+        if ((Get-Item -LiteralPath $path -ErrorAction Stop).Length -gt 2MB) { throw "Список $name больше 2 МиБ." }
+        $files[$name] = [IO.File]::ReadAllBytes($path)
+    }
+    return $files
+}
+
+function Export-NetFixBackup {
+    param([string]$Path, [psobject]$Context)
     $ctx = Resolve-NetFixContext $Context
-    Test-Source -Context $ctx
+    if (-not $ctx.State -or $ctx.State.Phase -ne 'Active' -or -not $ctx.RunDir) { throw 'Для резервной копии нужна действующая установка.' }
+    $file = Resolve-NetFixBackupPath $Path
+    if ([IO.File]::Exists($file)) { throw 'Копия уже существует. Выберите другое имя.' }
+    $tpl = Get-ActiveDiscordUdpTemplate $ctx
+    if (-not $tpl) { throw 'Не удалось определить сохранённый шаблон Discord.' }
+    $files = Get-NetFixSettingsFileMap $ctx.RunDir
+    $legacy = Get-NetFixLegacyDirectPair $ctx $ctx.RunDir
+    if ($legacy) { Merge-NetFixLegacyExclusionList $ctx.RunDir (Join-Path $ctx.BaseDir 'payload') $legacy $files }
+    $sums = [ordered]@{}
+    foreach ($name in $files.Keys) {
+        Assert-NetFixBackupList $name $files[$name]
+        $sums[$name] = Get-NetFixBytesHash $files[$name]
+    }
+    $meta = [ordered]@{
+        Format='NetFix-Settings-1'; Profile=$ctx.State.Profile; Template=$tpl.Key
+        AutoHostlist=(Get-StateAutoHostlist $ctx.State)
+        AutoStage=[bool]($ctx.State.PSObject.Properties['AutoStage'] -and $ctx.State.AutoStage)
+        Sha256=$sums
+    }
+    $files['settings.json'] = $script:Utf8.GetBytes(($meta | ConvertTo-Json -Depth 4))
+    Add-Type -AssemblyName System.IO.Compression
+    $tmp = Join-Path ([IO.Path]::GetDirectoryName($file)) ([guid]::NewGuid().ToString('N') + '.tmp')
+    $stream = [IO.File]::Open($tmp, 'CreateNew', 'Write', 'None')
+    try {
+        try {
+            $zip = [IO.Compression.ZipArchive]::new($stream, 'Create', $true)
+            try {
+                foreach ($name in $files.Keys) {
+                    $part = $zip.CreateEntry($name).Open()
+                    try { $part.Write($files[$name], 0, $files[$name].Length) } finally { $part.Dispose() }
+                }
+            } finally { $zip.Dispose() }
+            $stream.Flush($true)
+        } finally { $stream.Dispose() }
+        [IO.File]::Move($tmp, $file)
+    } finally { if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) } }
+}
+
+function Read-NetFixSettingsBackup {
+    param([string]$Path, [psobject]$Context)
+    $ctx = Resolve-NetFixContext $Context
+    $file = Resolve-NetFixBackupPath $Path
+    $lists = @(Get-NetFixBackupListName)
+    $allowed = $lists + 'settings.json'
+    $files = @{}
+    Add-Type -AssemblyName System.IO.Compression
+    $stream = [IO.File]::Open($file, 'Open', 'Read', 'Read')
+    try {
+        if ($stream.Length -gt 12MB) { throw 'ZIP с настройками больше 12 МиБ.' }
+        $zip = [IO.Compression.ZipArchive]::new($stream, 'Read', $true)
+        try {
+            if ($zip.Entries.Count -ne $allowed.Count) { throw 'В копии должен быть файл настроек и пять списков.' }
+            foreach ($entry in $zip.Entries) {
+                $name = $entry.FullName
+                if ($name -cnotin $allowed -or $files.ContainsKey($name)) { throw 'Лишняя или повторная запись в копии.' }
+                $limit = if ($name -eq 'settings.json') { 8KB } else { 2MB }
+                if ($entry.Length -gt $limit) { throw "Слишком большой файл $name." }
+                # Читаем ровно объявленную длину и проверяем фактический конец потока. Ничего не распаковываем на диск.
+                $bytes = [byte[]]::new([int]$entry.Length)
+                $part = $entry.Open()
+                try {
+                    $offset = 0
+                    while ($offset -lt $bytes.Length) {
+                        $n = $part.Read($bytes, $offset, $bytes.Length - $offset)
+                        if (-not $n) { throw "Не удалось дочитать $name." }
+                        $offset += $n
+                    }
+                    if ($part.ReadByte() -ne -1) { throw "Длина $name не совпала с указанной в ZIP." }
+                } finally { $part.Dispose() }
+                $files[$name] = $bytes
+            }
+        } finally { $zip.Dispose() }
+    } finally { $stream.Dispose() }
+    try { $meta = [Text.UTF8Encoding]::new($false,$true).GetString($files['settings.json']) | ConvertFrom-Json -ErrorAction Stop }
+    catch { throw 'Не удалось прочитать описание настроек в ZIP.' }
+    $files.Remove('settings.json')
+    $fields = @('Format','Profile','Template','AutoHostlist','AutoStage','Sha256')
+    if ($meta -isnot [pscustomobject] -or @($meta.PSObject.Properties).Count -ne $fields.Count -or
+        @($meta.PSObject.Properties.Name | Where-Object { $_ -cnotin $fields }).Count -or
+        $meta.Format -isnot [string] -or $meta.Format -cne 'NetFix-Settings-1' -or
+        $meta.AutoHostlist -isnot [bool] -or $meta.AutoStage -isnot [bool] -or
+        $meta.Profile -isnot [string] -or $meta.Profile -cnotin $ctx.Profiles -or
+        ($meta.AutoHostlist -and $meta.Profile -in @('VPN-Safe','Discord-LAN')) -or
+        $meta.Template -isnot [string] -or $meta.Sha256 -isnot [pscustomobject] -or
+        @($meta.Sha256.PSObject.Properties).Count -ne $lists.Count) { throw 'Несовместимый профиль или формат настроек.' }
+    $tpl = @(Get-DiscordUdpTemplates $ctx | Where-Object { $_.Key -ceq $meta.Template })
+    if ($tpl.Count -ne 1) { throw 'Шаблон из копии недоступен в этом движке.' }
+    foreach ($name in $lists) {
+        $expected = $meta.Sha256.PSObject.Properties[$name]
+        if (-not $expected -or $expected.Value -isnot [string] -or $expected.Value -cne (Get-NetFixBytesHash $files[$name])) {
+            throw "Контрольная сумма $name в копии неверна."
+        }
+        Assert-NetFixBackupList $name $files[$name]
+    }
+    return [pscustomobject]@{ Profile=$meta.Profile; Template=$tpl[0]; AutoHostlist=$meta.AutoHostlist; AutoStage=$meta.AutoStage; Lists=$files }
+}
+
+function Import-NetFixBackup {
+    param([string]$Path, [psobject]$Context)
+    $ctx = Resolve-NetFixContext $Context
+    if (-not $ctx.State -or $ctx.State.Phase -ne 'Active') { throw 'Сначала завершите установку.' }
+    Assert-ScriptMatchesInstalledVersion 'Импорт' $ctx
+    Verify-Own -Context $ctx
+    $data = Read-NetFixSettingsBackup $Path $ctx
+    $ahl = if ($data.AutoHostlist) { 'вкл.' } else { 'выкл.' }
+    $stage = if ($data.AutoStage) { 'вкл.' } else { 'выкл.' }
+    $message = "Заменить пять списков и вернуть профиль $($data.Profile)? Шаблон Discord — $($data.Template.Label). Автообучение — $ahl Проверка обновлений — $stage Служба перезапустится. Прежний снимок останется на диске. Используйте только свою копию."
+    if (-not (Ask $message $ctx)) { return $false }
+    Apply-NetFixUpdate -Context $ctx -Settings $data
+    return $true
+}
+
+function Copy-NetFixSettingsRun {
+    param($Context, [string]$Source, $Settings)
+    # Обновляем только данные. Движок, шаблоны и профиль берём из уже проверенной установки.
+    $map = Get-RunFileManifest -Context $Context -RunDir $Source
+    $dst = $Context.RunDir
+    foreach ($rel in $map.Keys) {
+        if ($rel -like 'lists\*-user.txt' -or $rel -in @('bin\ACTIVE_DISCORD_UDP.bin','lists\autohostlist.txt','lists\autohostlist-debug.log')) { continue }
+        $from = Join-Path $Source $rel
+        $to = Join-Path $dst $rel
+        Assert-PlainPath $from
+        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($to))
+        [IO.File]::Copy($from, $to, $false)
+        Test-NetFixFileHash $to $map[$rel]
+    }
+    $before = Join-Path $Source 'before.json'
+    Assert-PlainPath $before
+    [IO.File]::Copy($before, (Join-Path $dst 'before.json'), $false)
+    Write-Atomic (Join-Path $dst 'engine-manifest.json') ($map | ConvertTo-Json -Depth 4)
+    $Context.LogFile = Join-Path $dst 'netfix.log'
+    foreach ($name in (Get-NetFixBackupListName)) {
+        $path = Join-Path $dst "lists\$name"
+        Write-NetFixBytes -Path $path -Bytes $Settings.Lists[$name]
+        Test-NetFixFileHash $path (Get-NetFixBytesHash $Settings.Lists[$name])
+    }
+    $template = Join-Path $dst $Settings.Template.Key
+    Test-NetFixFileHash $template $Settings.Template.Hash
+    [IO.File]::Copy($template, (Join-Path $dst 'bin\ACTIVE_DISCORD_UDP.bin'), $false)
+    $Context.Profiles = @(Get-AvailableProfiles -Context $Context -RunDir $dst)
+}
+
+function Assert-NetFixOriginalListSet {
+    param([string]$Source, $Expected)
+    $actual = Get-NetFixSettingsFileMap $Source
+    foreach ($name in $actual.Keys) {
+        if (-not [Linq.Enumerable]::SequenceEqual([byte[]]$Expected[$name], [byte[]]$actual[$name])) {
+            throw "Список $name изменился при подготовке. Повторите операцию."
+        }
+    }
+}
+
+function Apply-NetFixUpdate {
+    param([psobject]$Context = $null, [psobject]$Settings = $null)
+    $ctx = Resolve-NetFixContext $Context
+    if (-not $Settings) { Test-Source -Context $ctx }
     if (-not $ctx.State -or $ctx.State.Phase -ne 'Active') {
         throw 'Обновление службы возможно только при активной установке NetFix.'
     }
@@ -3361,7 +3624,19 @@ function Apply-NetFixUpdate {
     $newId = [guid]::NewGuid().ToString('N')
     $newRunDir = Join-Path (Join-Path $ctx.EngineRoot 'runs') $newId
     $targetProfile = $oldProfile
-    if (-not $ctx.IsSandbox) {
+    $legacy = Get-NetFixLegacyDirectPair $ctx $oldRunDir
+    if ($legacy) {
+        $originalLists = Get-NetFixSettingsFileMap $oldRunDir
+        if (-not $ctx.IsSandbox -and -not (Ask 'Найден пилот 2.1.6 с дополнительными исключениями. Перенести их в личные списки доменов и IP? Отказ отменит обновление до остановки службы.' $ctx)) {
+            $ctx.UpdateCancelled = $true
+            Say 'Перенос отменён. Установка сохранена.' INFO $ctx
+            return
+        }
+    }
+    if ($Settings) {
+        $targetProfile = $Settings.Profile
+        $originalLists = Get-NetFixSettingsFileMap $oldRunDir
+    } elseif (-not $ctx.IsSandbox) {
         $targetProfile = if (Test-NetFixDiscordLanAvailable) { 'Discord-LAN' } else { 'VPN-Safe' }
         $reason = if ($targetProfile -eq 'VPN-Safe') { 'Подходящий Ethernet для Discord-LAN не обнаружен. ' } else { '' }
         if (-not (Ask ($reason + "Проверить обновление в режиме $($targetProfile)? Служба кратко перезапустится. Прежний профиль и файлы списков останутся на диске. Нет — отменить обновление.") $ctx)) {
@@ -3374,15 +3649,29 @@ function Apply-NetFixUpdate {
     if (Test-Path -LiteralPath $newRunDir) { throw 'Папка нового снимка уже существует.' }
     try {
         [void](Use-Run -Id $newId -Context $ctx)
-        Copy-Engine -SkipRescueSync -Context $ctx
+        if ($Settings) { Copy-NetFixSettingsRun $ctx $oldRunDir $Settings }
+        else { Copy-Engine -SkipRescueSync -Context $ctx }
         $avail = @(Get-AvailableProfiles -Context $ctx -RunDir $newRunDir)
         if ($targetProfile -notin $avail) {
-            if ($targetProfile -in @('VPN-Safe','Discord-LAN')) { throw "Обновление не содержит $targetProfile. Смена режима отменена." }
+            if ($Settings -or $targetProfile -in @('VPN-Safe','Discord-LAN')) { throw "Обновление не содержит $targetProfile. Смена режима отменена." }
             $targetProfile = Get-DefaultProfile -Context $ctx
             Say "Прежний профиль $oldProfile отсутствует в новой версии; выбран $targetProfile." WARN $ctx
         }
         $targetAhl = $oldAhl -and ($targetProfile -notin @('VPN-Safe','Discord-LAN'))
-        Copy-UserCustomizations -OldRunDir $oldRunDir -Context $ctx
+        if ($Settings) { $targetAhl = $Settings.AutoHostlist }
+        else {
+            Copy-UserCustomizations -OldRunDir $oldRunDir -Context $ctx
+            if ($legacy) {
+                Assert-NetFixMigratedLists $oldRunDir $newRunDir
+                $lists = Get-NetFixSettingsFileMap $newRunDir
+                Merge-NetFixLegacyExclusionList $oldRunDir $newRunDir $legacy $lists
+                foreach ($name in @('list-exclude-user.txt','ipset-exclude-user.txt')) {
+                    $path = Join-Path $newRunDir "lists\$name"
+                    Write-NetFixBytes $path $lists[$name]
+                    Test-NetFixFileHash $path (Get-NetFixBytesHash $lists[$name])
+                }
+            }
+        }
         Test-Profile -Name $targetProfile -AutoHostlist $targetAhl -Context $ctx
         Set-ActiveProfile -Name $targetProfile -AutoHostlist $targetAhl -Context $ctx
     } catch {
@@ -3419,7 +3708,8 @@ function Apply-NetFixUpdate {
         Set-SvcMode -Name $ctx.ServiceName -Mode 'demand' -Context $ctx
         Stop-One -Name $ctx.ServiceName -Context $ctx
         $stopped = $true
-        Assert-NetFixMigratedLists $oldRunDir $newRunDir
+        if ($Settings -or $legacy) { Assert-NetFixOriginalListSet $oldRunDir $originalLists }
+        else { Assert-NetFixMigratedLists $oldRunDir $newRunDir }
         Set-OwnImage -Context $ctx
         Reset-OwnedWinDivert -Context $ctx
         if ($ctx.IsSandbox) {
@@ -3434,7 +3724,8 @@ function Apply-NetFixUpdate {
         $ctx.State.Id = $newId
         $ctx.State | Add-Member -NotePropertyName AutoHostlist -NotePropertyValue $targetAhl -Force
         $ctx.State | Add-Member -NotePropertyName PreviousProfile -NotePropertyValue $oldProfile -Force
-        if ($targetProfile -in @('VPN-Safe','Discord-LAN')) {
+        if ($Settings) { $ctx.State | Add-Member -NotePropertyName AutoStage -NotePropertyValue $Settings.AutoStage -Force }
+        if ($Settings -or $targetProfile -in @('VPN-Safe','Discord-LAN')) {
             $ctx.State | Add-Member -NotePropertyName CompatBackupId -NotePropertyValue $oldId -Force
         }
         $ctx.State.Profile = $targetProfile
@@ -3470,6 +3761,10 @@ function Apply-NetFixUpdate {
             throw "Ошибка при откате обновления: $($_.Exception.Message). Запустите UNDO или OPTIONS для восстановления."
         }
         throw "Обновление отменено, прежняя версия восстановлена и работает. Причина: $switchErr"
+    }
+    if ($Settings) {
+        Say "Настройки восстановлены. Активен профиль $targetProfile. Предыдущий снимок сохранён." OK $ctx
+        return
     }
     try { [void](Sync-RescueFiles -Context $ctx) }
     catch { Say "Служба обновлена, но копия для восстановления не обновлена: $($_.Exception.Message). Сохраните папку пакета." WARN $ctx }
@@ -3692,6 +3987,36 @@ function Assert-ScriptMatchesInstalledVersion {
         if ($scriptVer -ne $installedVer) {
             throw "Запущен $ActionLabel от версии $($ctx.AppVersion), но на ПК установлена версия $installedVer. Запустите скрипт из $($ctx.InstallDir) (или обновите установку через INSTALL.bat более новой версии)."
         }
+    }
+}
+
+function Get-NetFixRecoveryPlan {
+    param($State)
+    if (-not $State -or $State.Phase -in @('Active','Restored')) { return }
+    $message = switch ($State.Phase) {
+        'Switching' { "Смена профиля не завершена. Можно вернуть профиль $($State.Profile) и прежний режим запуска." }
+        'Updating' { "Смена рабочего снимка не завершена. Можно вернуть прежний движок, профиль $($State.Profile) и списки." }
+        'Restoring' { 'Откат прерван. Можно продолжить удаление службы NetFix и возврат прежних настроек.' }
+        { $_ -in @('Prepared','Installing','TrialInstall','CommittingInstall') } {
+            'Установка не подтверждена. Можно отменить её и вернуть состояние до установки NetFix.'
+        }
+        default { throw 'Этап операции не распознан. Автоматическое восстановление недоступно.' }
+    }
+    # Привязываем согласие к прочитанной версии журнала, включая Id пробы и снимка.
+    return [pscustomobject]@{ Message=$message; Token=($State | ConvertTo-Json -Compress -Depth 10) }
+}
+
+function Invoke-NetFixRecovery {
+    param($Context, [string]$ExpectedToken)
+    # Вызывается после захвата общей блокировки и повторного чтения state.json.
+    $plan = Get-NetFixRecoveryPlan $Context.State
+    if (-not $plan -or $plan.Token -cne $ExpectedToken) {
+        throw 'Операция уже изменилась в другом окне. Обновите статус и проверьте его перед восстановлением.'
+    }
+    switch ($Context.State.Phase) {
+        'Switching' { Repair-PendingProfile -Context $Context }
+        'Updating'  { Repair-PendingUpdate -Context $Context }
+        default     { Restore-NetFix -Context $Context }
     }
 }
 
@@ -3932,6 +4257,13 @@ function Select-TrialGoal {
     }
 }
 
+function Format-TrialTiming {
+    param($Timing)
+    $goal = if ($null -eq $Timing.Target -or $Timing.Target -lt 0) { 'нет данных' } else { "$($Timing.Target) мс" }
+    $control = if ($null -eq $Timing.Control -or $Timing.Control -lt 0) { 'нет данных' } else { "$($Timing.Control) мс" }
+    return "цель $goal, контроль $control"
+}
+
 function Start-ProfileTrial {
     param([psobject]$Context = $null)
     $ctx = Resolve-NetFixContext $Context
@@ -3939,7 +4271,7 @@ function Start-ProfileTrial {
     Say 'Будет два коротких замера до/после: по три HTTPS-ответа от цели и example.com, без cookies/прокси. Время включает DNS/TLS/заголовки, но не полный рендер, звук или видео.' INFO $ctx
     if (-not (Ask 'Провести этот замер перед сменой и после?' $ctx)) { return $null }
     $pre = Get-TrialTimings -Goal $ctx.TrialGoal -Context $ctx
-    Say ('До: цель ' + $pre.Target + ' мс, контроль ' + $pre.Control + ' мс. -1 значит нет успешной серии.') INFO $ctx
+    Say ('До — ' + (Format-TrialTiming $pre)) INFO $ctx
     return $pre
 }
 
@@ -3951,7 +4283,7 @@ function Confirm-ProfileTrial {
     $ctx = Resolve-NetFixContext $Context
     if ($Before) {
         $post = Get-TrialTimings -Goal $ctx.TrialGoal -Context $ctx
-        Say ('После: цель ' + $post.Target + ' мс, контроль ' + $post.Control + ' мс.') INFO $ctx
+        Say ('После — ' + (Format-TrialTiming $post)) INFO $ctx
         if (($Before.Control -ge 0 -and $post.Control -lt 0) -or ($Before.Target -ge 0 -and $post.Target -lt 0)) {
             Say 'Ранее отвечавший контроль или целевой URL перестал отвечать. Отмена.' WARN $ctx
             return $false

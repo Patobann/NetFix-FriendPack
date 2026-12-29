@@ -44,7 +44,9 @@ Describe 'Действия пользователя и конкуренция о
                 $win = New-NetFixGuiWindow -Context $ctx
                 $ctrl = $win.Tag
                 Invoke-TestClick 'RefreshStatusButton'
-                $networkOff = -not $ctrl.Controls['CheckNetFixUpdateButton'].IsEnabled
+                Invoke-TestClick 'QuickCheckButton'
+                $networkOff = -not $ctrl.Controls['CheckNetFixUpdateButton'].IsEnabled -and
+                    $ctrl.Controls['QuickCheckText'].Text -match 'Автономный режим' -and -not $ctx.DiagnosticsHistory.Count
                 $gate = Enter-NetFixConfiguration $ctx
                 try {
                     Invoke-TestClick 'StopServiceButton'

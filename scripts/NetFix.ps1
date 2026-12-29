@@ -17,7 +17,7 @@ try {
     [Console]::InputEncoding = $utf8Console
 } catch {}
 
-$script:AppVersion='2.1.6'
+$script:AppVersion='2.1.7'
 $script:Base = Split-Path -Parent $PSScriptRoot
 $script:Self = $PSCommandPath
 $script:Root = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'NetFix FriendPack 2'
@@ -251,9 +251,22 @@ function Show-Options {
     Write-Host "7. Автопроверка обновлений раз в сутки [сейчас: $updLabel] (только уведомляет, сама не ставит)"
     Write-Host '11. Скачать оригинальную базу Zapret (Flowseal) в отдельную папку (текущую версию не трогает)'
     Write-Host ''
+    Write-Host '13. Сохранить личные настройки и списки в новый ZIP'
+    Write-Host '14. Восстановить настройки из своего ZIP с пробным запуском'
     $pick = Read-Host 'Введите номер пункта (или Enter для выхода)'
     if ($ctx.Offline -and $pick -in @('2','3','5','6','11')) { throw 'Этот пункт требует сети. Выбран режим -Offline.' }
     switch ($pick) {
+        '13' {
+            $path = (Read-Host 'Полный путь нового ZIP. Файл содержит личные данные, не пересылайте его').Trim().Trim('"')
+            if (-not $path) { return }
+            Export-NetFixBackup $path $ctx
+            Say 'Личная копия настроек сохранена.' OK $ctx
+        }
+        '14' {
+            $path = (Read-Host 'Полный путь к своей резервной копии ZIP').Trim().Trim('"')
+            if (-not $path) { return }
+            if (-not (Import-NetFixBackup $path $ctx)) { Say 'Импорт отменён.' INFO $ctx }
+        }
         '1' {
             for ($i = 0; $i -lt $profiles.Count; $i++) {
                 $mark = if ($profiles[$i] -eq $ctx.State.Profile) { ' [активен]' } else { '' }
@@ -355,7 +368,8 @@ function Invoke-NetFixEntry {
                 }
             }
         } else {
-            throw "Незавершённая операция ($($ctx.State.Phase)). Используйте UNDO."
+            $plan = Get-NetFixRecoveryPlan $ctx.State
+            throw "$($plan.Message) Откройте GUI.bat для выбора или OPTIONS.bat для восстановления."
         }
         if ($Offline) { Say 'Внешних запросов не было.' INFO $ctx; return 0 }
         if (Ask 'Провести отдельную диагностику Steam Workshop / домена?' $ctx) { Show-SiteDiagnostics -Context $ctx }

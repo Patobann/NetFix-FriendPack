@@ -1419,6 +1419,19 @@ function Invoke-PendingNetFixUpdate {
     }
 }
 
+function Get-NetFixUpdatePreview {
+    param($Info, [string]$Repo, [version]$CurrentVersion, [bool]$Install)
+    $notes = [string](Get-UpdaterContextProperty $Info 'Notes' '')
+    # Примечания релиза — внешний текст. Оставляем его отдельным от вопроса программы.
+    $notes = ($notes -replace '[\p{Cc}\p{Cf}\s]+',' ').Trim()
+    if ($notes.Length -gt 550) { $notes = $notes.Substring(0,550) + '…' }
+    if (-not $notes) { $notes = 'Описание изменений отсутствует.' }
+    $action = if ($Install) {
+        'Скачать и проверить обновление? Перед перезапуском службы потребуется подтверждение профиля.'
+    } else { 'Скачать и проверить архив без установки службы?' }
+    return "NetFix $CurrentVersion → $($Info.Version) • GitHub $Repo`n`nПримечания автора`n«$notes»`n`n$action"
+}
+
 function Invoke-NoVpnNetFixUpdate {
     param(
         $Context = $null,
@@ -1497,16 +1510,18 @@ function Invoke-NoVpnNetFixUpdate {
     $hasActive = ($null -ne $st -and $st.Phase -eq 'Active')
     $prompter = Get-UpdaterContextProperty $ctx 'InteractivePrompter' $null
 
-    if (-not $NoConfirm -and (-not $isSandbox -or $null -ne $prompter) -and $null -eq $OnProgress -and (Get-Command Ask -ErrorAction SilentlyContinue)) {
-        $prompt = if ($hasActive) { "Скачать и установить NetFix $($info.Version) без VPN (через codeload.github.com)? Списки сохранятся. Перед пробой NetFix запросит подтверждение профиля." } else { "Скачать и проверить архив NetFix $($info.Version)?" }
+    if (-not $NoConfirm -and (-not $isSandbox -or $null -ne $prompter) -and (Get-Command Ask -ErrorAction SilentlyContinue)) {
+        Test-UpdaterCancelled $CancellationToken
+        $prompt = Get-NetFixUpdatePreview $info $Repo $currentVer ($hasActive -and -not $StageOnly)
         $askCmd = Get-Command Ask -ErrorAction SilentlyContinue
         $confirmed = if ($askCmd -and $askCmd.Parameters.ContainsKey('Context')) { Ask $prompt $ctx } else { Ask $prompt }
         if (-not $confirmed) {
             Write-UpdaterSay -Text 'Обновление отменено.' -Kind 'INFO' -Context $ctx
-            return [pscustomobject]@{ Ok = $false; Mode = 'Cancelled'; UpToDate = $false; Version = $info.Version }
+            return [pscustomobject]@{ Ok = $false; Mode = 'Cancelled'; UpToDate = $false; Version = $info.Version; Message = 'Загрузка отменена.' }
         }
     }
 
+    Test-UpdaterCancelled $CancellationToken
     $installDir = [string](Get-UpdaterContextProperty $ctx 'InstallDir' '')
     $stagingRoot = Get-UpdaterWritableStagingRoot $ctx
     $updRoot = Join-Path $stagingRoot 'updates'

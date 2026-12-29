@@ -1,0 +1,35 @@
+name: Windows checks
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify package files
+        run: .\scripts\NetFix.ps1 -Action Verify -Offline
+
+      - name: Test scripts, GUI, rollback and packaging
+        run: .\tests\Run-Tests.ps1 -PesterVersion 3.4.0
+
+      - name: Check offline compatibility
+        run: .\tests\Compatibility.Offline.ps1

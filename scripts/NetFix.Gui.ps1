@@ -58,7 +58,7 @@ function Set-GuiBusyState {
     $Ctrl.IsBusy = $Busy
     $mutatingNames = @(
         'RefreshStatusButton', 'InstallButton', 'StartServiceButton', 'StopServiceButton', 'RepairButton', 'UndoButton',
-        'RunBatchDiagButton', 'CompareSnapshotsButton',
+        'QuickCheckButton', 'RunBatchDiagButton', 'BackupButton', 'ImportSettingsButton',
         'TrialSwitchButton', 'QuickSwitchButton', 'AutoHostlistToggleButton', 'ClearAutoHostlistButton',
         'MoveToExcludeButton', 'AddToGeneralButton', 'SaveUserListButton', 'ApplyDiscordTemplateButton',
         'CheckDohResolversButton', 'ApplyChromeDohButton', 'ApplyFirefoxDohButton',
@@ -88,6 +88,8 @@ function Set-GuiBusyState {
         $running = $active -and $st.ServiceStatus -eq 'Running'
         $Ctrl.Controls['StartServiceButton'].IsEnabled = ($active -and $st.ServiceStatus -eq 'Stopped')
         $Ctrl.Controls['StopServiceButton'].IsEnabled = $running
+        $Ctrl.Controls['BackupButton'].IsEnabled = $active
+        $Ctrl.Controls['ImportSettingsButton'].IsEnabled = $running
         $Ctrl.Controls['UndoButton'].IsEnabled = $st.Phase -notin @('NotInstalled','Restored')
         $Ctrl.Controls['RepairButton'].IsEnabled = $st.Phase -notin @('NotInstalled','Restored')
         foreach ($name in @('TrialSwitchButton','QuickSwitchButton','ApplyDiscordTemplateButton','AutoHostlistToggleButton')) {
@@ -105,6 +107,14 @@ function Set-GuiBusyState {
         }
     }
 
+    foreach ($name in @('SnapshotASelector','SnapshotBSelector')) { $Ctrl.Controls[$name].IsEnabled = -not $Busy }
+    Show-GuiSelectedComparison $Ctrl
+
+    $Ctrl.Controls['RecoverNowButton'].IsEnabled = (-not $Busy -and [bool]$Ctrl.RecoveryToken)
+    if ($Ctrl.RecoveryToken -or ($st -and $st.Error)) {
+        $Ctrl.Controls['RepairButton'].IsEnabled = $false
+        $Ctrl.Controls['InstallButton'].IsEnabled = $false
+    }
     $confirmProfBtn = $Ctrl.Controls['ConfirmTrialProfileButton']
     $rollbackProfBtn = $Ctrl.Controls['RollbackTrialProfileButton']
     if ($null -ne $confirmProfBtn) { $confirmProfBtn.IsEnabled = (-not $Busy -and $pendingProfile) }
@@ -243,18 +253,18 @@ function Start-GuiBackgroundTask {
                 }.GetNewClosure()
 
                 $token.ThrowIfCancellationRequested()
-                if ($taskName -notin @('BatchDiag','CheckDoh','CheckUpdate','FlowsealDl')) {
+                if ($taskName -notin @('BatchDiag','QuickCheck','CheckDoh','CheckUpdate','FlowsealDl')) {
                     if (-not $ctx.IsSandbox) {
                         Test-System
                         if ($taskName -eq 'Install') { Test-Extracted -Context $ctx; Assert-PlainPath $ctx.BaseDir }
                     }
                     $gate = Enter-NetFixConfiguration -Context $ctx
-                    if ($taskName -notin @('Install','Repair','Undo','ApplyNetFixUpdate')) {
+                    if ($taskName -notin @('Install','Repair','Undo','ApplyNetFixUpdate','Backup')) {
                         Assert-ScriptMatchesInstalledVersion -ActionLabel 'GUI' -Context $ctx
                     }
                     $noInstall = (-not $ctx.State -or $ctx.State.Phase -eq 'Restored')
                     $stageOnly = $noInstall -and $taskName -in @('ApplyNetFixUpdate','ZapretDropIn')
-                    if (-not $stageOnly -and -not $ctx.IsSandbox -and -not (Test-NetFixIsElevated)) {
+                    if (-not $stageOnly -and $taskName -ne 'Backup' -and -not $ctx.IsSandbox -and -not (Test-NetFixIsElevated)) {
                         throw 'Для этого действия запустите GUI от имени администратора.'
                     }
                     if ($ctx.State -and $ctx.State.Phase -notin @('Active','Restored') -and
@@ -346,8 +356,19 @@ function Stop-GuiActiveWorker {
     $Ctrl.ActiveWorker = $null
 }
 
+function Show-GuiDiagnosticSnapshot {
+    param($Ctrl, $Snapshot)
+    if (-not $Snapshot) { return }
+    $Ctrl.Controls['DiagnosticsResultsGrid'].ItemsSource = @(Get-GuiProp $Snapshot 'Results' @())
+    $sum = Get-GuiProp $Snapshot 'Summary' $null
+    if ($sum) {
+        $Ctrl.Controls['DiagnosticsSummaryText'].Text = "Снимок [$($Snapshot.RunId)] ($($Snapshot.Profile)) • успешно $($sum.PassedCount) из $($sum.TotalCount) • ср. задержка $(Format-DiagTime $sum.AvgLatencyMs) • $($Snapshot.ProxyStatus)"
+    }
+    Refresh-GuiSnapshots -Ctrl $Ctrl -Latest
+}
+
 function Refresh-GuiSnapshots {
-    param([Parameter(Mandatory = $true)]$Ctrl)
+    param([Parameter(Mandatory = $true)]$Ctrl, [switch]$Latest)
     $ctx = $Ctrl.Context
     $hist = @(Get-GuiProp $ctx 'DiagnosticsHistory' @())
 
@@ -377,19 +398,43 @@ function Refresh-GuiSnapshots {
     }
 
     $arr = $items.ToArray()
-    $selA.ItemsSource = $arr
-    $selB.ItemsSource = $arr
-
-    if ($arr.Count -gt 0) {
+    # Смена ItemsSource поочерёдно сбрасывает оба SelectedItem.
+    $Ctrl.RefreshingSnapshots = $true
+    try {
+        $selA.ItemsSource = $arr
+        $selB.ItemsSource = $arr
         $idxA = -1; $idxB = -1
-        for ($i = 0; $i -lt $arr.Count; $i++) {
-            if ($prevAId -and $arr[$i].RunId -eq $prevAId) { $idxA = $i }
-            if ($prevBId -and $arr[$i].RunId -eq $prevBId) { $idxB = $i }
+        if (-not $Latest) {
+            for ($i = 0; $i -lt $arr.Count; $i++) {
+                if ($prevAId -and $arr[$i].RunId -eq $prevAId) { $idxA = $i }
+                if ($prevBId -and $arr[$i].RunId -eq $prevBId) { $idxB = $i }
+            }
         }
-        if ($idxA -lt 0) { $idxA = if ($arr.Count -ge 2) { $arr.Count - 2 } else { 0 } }
-        if ($idxB -lt 0) { $idxB = $arr.Count - 1 }
+        if ($idxA -lt 0 -or $idxB -lt 0) {
+            $idxA = if ($arr.Count -ge 2) { $arr.Count - 2 } elseif ($arr.Count) { 0 } else { -1 }
+            $idxB = if ($arr.Count -ge 2) { $arr.Count - 1 } else { -1 }
+        }
         $selA.SelectedIndex = $idxA
         $selB.SelectedIndex = $idxB
+    } finally { $Ctrl.RefreshingSnapshots = $false }
+    Show-GuiSelectedComparison $Ctrl
+}
+
+function Show-GuiSelectedComparison {
+    param($Ctrl)
+    if ($Ctrl.RefreshingSnapshots) { return }
+    $a = $Ctrl.Controls['SnapshotASelector'].SelectedItem
+    $b = $Ctrl.Controls['SnapshotBSelector'].SelectedItem
+    $valid = $a -and $b -and $a.RunId -ne $b.RunId
+    foreach ($name in @('CompareSnapshotsButton','ExportTxtButton','ExportCsvButton','ExportJsonButton','CopySummaryButton','ShareSummaryButton')) {
+        $Ctrl.Controls[$name].IsEnabled = ($valid -and -not $Ctrl.IsBusy)
+    }
+    if ($valid) {
+        Show-GuiComparison $Ctrl (Compare-DiagnosticsRuns -SnapshotA $a.Snapshot -SnapshotB $b.Snapshot)
+    } else {
+        $Ctrl.LastComparison = $null
+        $Ctrl.Controls['ComparisonGrid'].ItemsSource = $null
+        $Ctrl.Controls['ComparisonSummaryText'].Text = 'Для сравнения и экспорта выберите два разных замера.'
     }
 }
 
@@ -400,7 +445,7 @@ function Show-GuiComparison {
         [string]$GridName = 'ComparisonGrid',
         [string]$SummaryName = 'ComparisonSummaryText'
     )
-    $Ctrl.LastComparison = $Comparison
+    if ($GridName -eq 'ComparisonGrid') { $Ctrl.LastComparison = $Comparison }
     $grid = $Ctrl.Controls[$GridName]
     if ($null -ne $grid) {
         $grid.ItemsSource = @(Get-GuiProp $Comparison 'Items' @())
@@ -489,6 +534,10 @@ function Refresh-GuiStatus {
     $ctx = $Ctrl.Context
     $st = Get-NetFixStatus -Context $ctx
     $Ctrl.LastStatus = $st
+    $plan = if ($st.InstallStatus -eq 'PendingOperation') { Get-NetFixRecoveryPlan $ctx.State }
+    $Ctrl.RecoveryToken = if ($plan) { $plan.Token } else { '' }
+    $Ctrl.Controls['RecoveryPanel'].Visibility = if ($plan) { 'Visible' } else { 'Collapsed' }
+    $Ctrl.Controls['RecoveryMessage'].Text = if ($plan) { $plan.Message } else { '' }
     $Ctrl.ProfileTrialId = if ($st.Phase -eq 'Switching') { [string](Get-GuiProp $ctx.State 'TrialId' '') } else { '' }
     $Ctrl.EngineTrialId = if ($st.Phase -eq 'Updating' -and (Get-GuiProp $ctx.State 'EngineRollback' $null)) { [string]$ctx.State.PendingRunId } else { '' }
     $Ctrl.PendingTrialProfile = [bool]$Ctrl.ProfileTrialId
@@ -709,25 +758,26 @@ function Refresh-GuiStatus {
 function Invoke-GuiActionRepair {
     param([Parameter(Mandatory = $true)]$Ctrl)
     if (-not (Test-GuiElevationOrPrompt -Ctrl $Ctrl)) { return }
-    Start-GuiBackgroundTask -Ctrl $Ctrl -TaskName 'Repair' -BusyMessage 'Восстановление состояния NetFix...' -AllowCancel:$false -WorkScript {
+    $expected = $Ctrl.RecoveryToken
+    if ($expected -and -not $Ctrl.Context.IsSandbox) {
+        $message = $Ctrl.Controls['RecoveryMessage'].Text + ' Выполнить восстановление сейчас?'
+        if ([Windows.MessageBox]::Show($Ctrl.Window, $message, 'Восстановление NetFix', 'YesNo', 'Warning', 'No') -ne 'Yes') { return }
+    }
+    Start-GuiBackgroundTask -Ctrl $Ctrl -TaskName 'Repair' -BusyMessage 'Проверка состояния NetFix...' -AllowCancel:$false -Arguments @{ Token=$expected } -WorkScript {
         param($ctx, $argMap, $token, $onProgress)
-        $st = Read-State -Context $ctx
+        if ($argMap.Token) {
+            Invoke-NetFixRecovery -Context $ctx -ExpectedToken $argMap.Token
+            return 'Восстановление завершено. Проверьте состояние на вкладке обзора.'
+        }
+        $st = $ctx.State
         if (-not $st) { return 'Состояние state.json отсутствует.' }
-        if ($st.Phase -in @('Prepared', 'Installing', 'TrialInstall', 'CommittingInstall', 'Restoring')) {
-            Restore-NetFix -Context $ctx
-            return 'Незавершённая установка отменена и откачена.'
-        } elseif ($st.Phase -eq 'Switching') {
-            Repair-PendingProfile -Context $ctx
-            return 'Незавершённая смена профиля восстановлена.'
-        } elseif ($st.Phase -eq 'Updating') {
-            Repair-PendingUpdate -Context $ctx
-            return 'Незавершённое обновление откачено к прежней рабочей версии.'
-        } elseif ($st.Phase -eq 'Active') {
+        if ($st.Phase -eq 'Active') {
+            Assert-ScriptMatchesInstalledVersion 'Проверка' $ctx
             Verify-Own -Context $ctx
             Assert-ActiveNetFixFiles $ctx $ctx.State.Profile (Get-StateAutoHostlist $ctx.State)
             return 'Служба и целостность проверены — повреждений не обнаружено.'
         }
-        return "Текущая фаза: $($st.Phase)"
+        throw 'Состояние изменилось. Обновите статус перед восстановлением.'
     } -OnComplete {
         param($ctrl, $res)
         $ctrl.PendingTrialProfile = $false
@@ -888,6 +938,18 @@ function New-NetFixGuiWindow {
             <TabItem Header="Обзор и служба">
                 <ScrollViewer VerticalScrollBarVisibility="Auto">
                     <StackPanel Margin="4">
+                        <Border x:Name="RecoveryPanel" Visibility="Collapsed" Background="#FEF3C7" BorderBrush="#FCD34D" BorderThickness="1" CornerRadius="6" Padding="12" Margin="0,0,0,10">
+                            <DockPanel>
+                                <Button x:Name="RecoverNowButton" DockPanel.Dock="Right" Content="Восстановить" Style="{StaticResource ModernButton}" Margin="14,0,0,0"/>
+                                <TextBlock x:Name="RecoveryMessage" TextWrapping="Wrap" Foreground="#92400E" VerticalAlignment="Center"/>
+                            </DockPanel>
+                        </Border>
+                        <Border Style="{StaticResource CardStyle}">
+                            <DockPanel>
+                                <Button x:Name="QuickCheckButton" DockPanel.Dock="Left" Content="Быстрая проверка" Style="{StaticResource PrimaryButton}" Margin="0,0,14,0" VerticalAlignment="Center"/>
+                                <TextBlock x:Name="QuickCheckText" Text="Служба, сеть, системный DNS и прямые HTTPS-запросы к example.com, Discord, YouTube и Steam." TextWrapping="Wrap" VerticalAlignment="Center"/>
+                            </DockPanel>
+                        </Border>
                         <Border Style="{StaticResource CardStyle}">
                             <Grid>
                                 <Grid.ColumnDefinitions>
@@ -938,11 +1000,21 @@ function New-NetFixGuiWindow {
                                     <Button x:Name="InstallButton" Content="Установить / Обновить службу" Style="{StaticResource PrimaryButton}" Margin="0,0,8,8"/>
                                     <Button x:Name="StartServiceButton" Content="Запустить службу" Style="{StaticResource SuccessButton}" Margin="0,0,8,8"/>
                                     <Button x:Name="StopServiceButton" Content="Остановить службу" Style="{StaticResource ModernButton}" Margin="0,0,8,8"/>
-                                    <Button x:Name="RepairButton" Content="Восстановить / Починить" Style="{StaticResource ModernButton}" Margin="0,0,8,8"/>
+                                    <Button x:Name="RepairButton" Content="Проверить целостность" Style="{StaticResource ModernButton}" Margin="0,0,8,8"/>
                                     <Button x:Name="UndoButton" Content="Удалить и откатить (UNDO)" Style="{StaticResource DangerButton}" Margin="0,0,8,8"/>
                                 </WrapPanel>
                                 <TextBlock Text="Примечание: программа не является VPN, не добавляет корневые сертификаты и не меняет системный DNS сетевого адаптера. В обычном режиме без UAC доступны диагностика и просмотр профилей."
                                            Foreground="#64748B" FontSize="12" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                            </StackPanel>
+                        </Border>
+                        <Border Style="{StaticResource CardStyle}">
+                            <StackPanel>
+                                <TextBlock Text="Резервная копия настроек" FontSize="15" FontWeight="SemiBold" Margin="0,0,0,8"/>
+                                <WrapPanel>
+                                    <Button x:Name="BackupButton" Content="Сохранить копию…" Style="{StaticResource ModernButton}" Margin="0,0,8,6"/>
+                                    <Button x:Name="ImportSettingsButton" Content="Восстановить из ZIP…" Style="{StaticResource ModernButton}" Margin="0,0,8,6"/>
+                                </WrapPanel>
+                                <TextBlock x:Name="SettingsFeedbackText" Text="Личный ZIP содержит списки, профиль, шаблон Discord и параметры автообучения и обновлений. Не пересылайте его." TextWrapping="Wrap" Foreground="#475569"/>
                             </StackPanel>
                         </Border>
                     </StackPanel>
@@ -1002,7 +1074,7 @@ function New-NetFixGuiWindow {
                             <DataGridTextColumn Header="Протокол" Binding="{Binding Transport}" Width="75"/>
                             <DataGridTextColumn Header="Статус" Binding="{Binding Status}" Width="65"/>
                             <DataGridTextColumn Header="Код" Binding="{Binding HttpCode}" Width="55"/>
-                            <DataGridTextColumn Header="Задержка, мс" Binding="{Binding LatencyMs}" Width="90"/>
+                            <DataGridTextColumn Header="Задержка, мс" Binding="{Binding LatencyMs, TargetNullValue=—}" Width="90"/>
                             <DataGridTextColumn Header="Байт" Binding="{Binding BytesRead}" Width="70"/>
                             <DataGridTextColumn Header="IP" Binding="{Binding ResolvedIp}" Width="115"/>
                             <DataGridTextColumn Header="Детали" Binding="{Binding Note}" Width="*"/>
@@ -1020,9 +1092,10 @@ function New-NetFixGuiWindow {
                                 <Button x:Name="ExportTxtButton" Content="Экспорт .txt" Style="{StaticResource ModernButton}" Margin="0,0,6,0"/>
                                 <Button x:Name="ExportCsvButton" Content="Экспорт .csv" Style="{StaticResource ModernButton}" Margin="0,0,6,0"/>
                                 <Button x:Name="ExportJsonButton" Content="Экспорт .json" Style="{StaticResource ModernButton}" Margin="0,0,6,0"/>
-                                <Button x:Name="CopySummaryButton" Content="Копировать" Style="{StaticResource ModernButton}"/>
+                                <Button x:Name="CopySummaryButton" Content="Копировать" Style="{StaticResource ModernButton}" Margin="0,0,6,0"/>
+                                <Button x:Name="ShareSummaryButton" Content="Сводка без адресов" ToolTip="Скопировать только количество проверок и их результаты" Style="{StaticResource ModernButton}"/>
                             </WrapPanel>
-                            <TextBlock x:Name="ComparisonSummaryText" Text="Снимки сохраняются автоматически после каждого замера в рамках сеанса." Foreground="#475569" FontSize="12"/>
+                            <TextBlock x:Name="ComparisonSummaryText" TextWrapping="Wrap" Text="Снимки сохраняются автоматически после каждого замера в рамках сеанса." Foreground="#475569" FontSize="12"/>
                         </StackPanel>
                     </Border>
 
@@ -1051,9 +1124,9 @@ function New-NetFixGuiWindow {
                             <DataGridTextColumn Header="Протокол" Binding="{Binding Transport}" Width="75"/>
                             <DataGridTextColumn Header="До" Binding="{Binding BeforeStatus}" Width="60"/>
                             <DataGridTextColumn Header="После" Binding="{Binding AfterStatus}" Width="60"/>
-                            <DataGridTextColumn Header="До, мс" Binding="{Binding BeforeMs}" Width="70"/>
-                            <DataGridTextColumn Header="После, мс" Binding="{Binding AfterMs}" Width="75"/>
-                            <DataGridTextColumn Header="Δ мс" Binding="{Binding DeltaMs}" Width="70"/>
+                            <DataGridTextColumn Header="До, мс" Binding="{Binding BeforeMs, TargetNullValue=—}" Width="70"/>
+                            <DataGridTextColumn Header="После, мс" Binding="{Binding AfterMs, TargetNullValue=—}" Width="75"/>
+                            <DataGridTextColumn Header="Δ мс" Binding="{Binding DeltaMs, TargetNullValue=—}" Width="70"/>
                             <DataGridTextColumn Header="До, Б" Binding="{Binding BeforeBytes}" Width="70"/>
                             <DataGridTextColumn Header="После, Б" Binding="{Binding AfterBytes}" Width="75"/>
                             <DataGridTextColumn Header="Вердикт" Binding="{Binding Verdict}" Width="*"/>
@@ -1167,7 +1240,7 @@ function New-NetFixGuiWindow {
                                         <DataGridTextColumn Header="Резолвер" Binding="{Binding Label}" Width="190"/>
                                         <DataGridTextColumn Header="Протокол" Binding="{Binding Transport}" Width="75"/>
                                         <DataGridTextColumn Header="Статус" Binding="{Binding Status}" Width="65"/>
-                                        <DataGridTextColumn Header="Задержка, мс" Binding="{Binding LatencyMs}" Width="90"/>
+                                        <DataGridTextColumn Header="Задержка, мс" Binding="{Binding LatencyMs, TargetNullValue=—}" Width="90"/>
                                         <DataGridTextColumn Header="IP" Binding="{Binding ResolvedIp}" Width="120"/>
                                         <DataGridTextColumn Header="Примечание" Binding="{Binding Note}" Width="*"/>
                                     </DataGrid.Columns>
@@ -1273,9 +1346,9 @@ function New-NetFixGuiWindow {
                                         <DataGridTextColumn Header="Ресурс" Binding="{Binding Label}" Width="180"/>
                                         <DataGridTextColumn Header="До" Binding="{Binding BeforeStatus}" Width="60"/>
                                         <DataGridTextColumn Header="После" Binding="{Binding AfterStatus}" Width="60"/>
-                                        <DataGridTextColumn Header="До, мс" Binding="{Binding BeforeMs}" Width="70"/>
-                                        <DataGridTextColumn Header="После, мс" Binding="{Binding AfterMs}" Width="75"/>
-                                        <DataGridTextColumn Header="Δ мс" Binding="{Binding DeltaMs}" Width="70"/>
+                                        <DataGridTextColumn Header="До, мс" Binding="{Binding BeforeMs, TargetNullValue=—}" Width="70"/>
+                                        <DataGridTextColumn Header="После, мс" Binding="{Binding AfterMs, TargetNullValue=—}" Width="75"/>
+                                        <DataGridTextColumn Header="Δ мс" Binding="{Binding DeltaMs, TargetNullValue=—}" Width="70"/>
                                         <DataGridTextColumn Header="Вердикт" Binding="{Binding Verdict}" Width="*"/>
                                     </DataGrid.Columns>
                                 </DataGrid>
@@ -1330,13 +1403,15 @@ function New-NetFixGuiWindow {
     $controlNames = @(
         'MainTabs', 'AppVersionText', 'StatusBadgeBorder', 'StatusBadgeText',
         'PrivilegeBadgeBorder', 'PrivilegeBadgeText', 'ElevateButton', 'ProxyStatusBannerText',
+        'QuickCheckButton', 'QuickCheckText', 'BackupButton', 'ImportSettingsButton', 'SettingsFeedbackText',
+        'RecoveryPanel', 'RecoveryMessage', 'RecoverNowButton',
         'OverviewServiceStatusText', 'OverviewProfileText', 'OverviewAutoHostlistText',
         'OverviewDiscordText', 'OverviewDohText', 'OverviewWinDivertText', 'OverviewProxyText', 'OverviewRunDirText',
         'RefreshStatusButton', 'InstallButton', 'StartServiceButton', 'StopServiceButton', 'RepairButton', 'UndoButton',
         'CustomDomainTextBox', 'CustomDohTextBox', 'WorkshopIdTextBox', 'IncludeSystemDnsCheckBox',
         'RunBatchDiagButton', 'CancelDiagButton', 'DiagnosticsSummaryText', 'DiagnosticsResultsGrid',
         'SnapshotASelector', 'SnapshotBSelector', 'CompareSnapshotsButton', 'ComparisonSummaryText', 'ComparisonGrid',
-        'ExportTxtButton', 'ExportCsvButton', 'ExportJsonButton', 'CopySummaryButton',
+        'ExportTxtButton', 'ExportCsvButton', 'ExportJsonButton', 'CopySummaryButton', 'ShareSummaryButton',
         'ProfilesListBox', 'TcpTimestampsWarningText', 'ProfileDetailsTextBox',
         'TrialGoalCombo', 'TrialCustomUriTextBox', 'TrialSwitchButton', 'QuickSwitchButton',
         'ConfirmTrialProfileButton', 'RollbackTrialProfileButton', 'TrialStatusText',
@@ -1376,7 +1451,9 @@ function New-NetFixGuiWindow {
         EditorOriginal      = ''
         EditorHash          = ''
         LastStatus          = $null
+        RecoveryToken       = ''
         LastComparison      = $null
+        RefreshingSnapshots = $false
         ActiveWorker        = $null
         LogQueue            = [Collections.Concurrent.ConcurrentQueue[string]]::new()
         EventQueue          = [Collections.Concurrent.ConcurrentQueue[psobject]]::new()
@@ -1493,6 +1570,7 @@ function New-NetFixGuiWindow {
                 }
                 Refresh-GuiStatus -Ctrl $c
             } elseif ($evType -eq 'Cancelled') {
+                if ($worker -and $worker.TaskName -eq 'QuickCheck') { $c.Controls['QuickCheckText'].Text = 'Проверка отменена.' }
                 Set-GuiBusyState -Ctrl $c -Busy $false -StatusText 'Операция отменена пользователем'
                 Append-GuiLogLine -Ctrl $c -Line '[WARN] Операция отменена пользователем.'
                 Refresh-GuiStatus -Ctrl $c
@@ -1564,6 +1642,22 @@ function New-NetFixGuiWindow {
     $controls['CancelDiagButton'].Add_Click($cancelHandler)
 
     # Tab 1: Service & Overview
+    if ($ctx.Offline) { $controls['QuickCheckText'].Text = 'Автономная проверка службы и режима сети без внешних запросов.' }
+    $controls['QuickCheckButton'].Add_Click({
+        $c = ([Windows.Window]::GetWindow($this)).Tag
+        $c.Controls['QuickCheckText'].Text = 'Проверка началась. Предыдущий результат сброшен.'
+        Start-GuiBackgroundTask $c 'QuickCheck' 'Проверка службы и сети...' -WorkScript {
+            param($ctx, $argMap, $token, $onProgress)
+            Invoke-NetFixQuickCheck $ctx $token $onProgress
+        } -OnComplete {
+            param($ctrl, $result)
+            $ctrl.Controls['QuickCheckText'].Text = $result.Message
+            Show-GuiDiagnosticSnapshot $ctrl $result.Snapshot
+        } -OnError {
+            param($ctrl, $message)
+            $ctrl.Controls['QuickCheckText'].Text = "Проверка не завершена. $message"
+        }
+    })
     $controls['RefreshStatusButton'].Add_Click({
         $c = ([Windows.Window]::GetWindow($this)).Tag
         Refresh-GuiStatus -Ctrl $c
@@ -1607,6 +1701,58 @@ function New-NetFixGuiWindow {
         }
     })
 
+    $settingsHandler = {
+        $c = ([Windows.Window]::GetWindow($this)).Tag
+        $restore = $this.Name -eq 'ImportSettingsButton'
+        Save-GuiListDraft $c
+        $info = $c.Controls['SettingsFeedbackText']
+        if ($c.ListDrafts.Count) {
+            $info.Text = 'Сначала сохраните правки списков или сбросьте черновики кнопкой «Перечитать».'
+            return
+        }
+        if ($restore -and -not (Test-GuiElevationOrPrompt $c)) { return }
+        $dialog = $null
+        try {
+            if ($restore) {
+                $dialog = [Windows.Forms.OpenFileDialog]::new()
+                $dialog.Title = 'Выберите свою резервную копию NetFix'
+            } else {
+                $dialog = [Windows.Forms.SaveFileDialog]::new()
+                $dialog.Title = 'Сохранить личные настройки в новый ZIP'
+                $dialog.FileName = 'netfix-settings-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.zip'
+            }
+            $dialog.Filter = 'Настройки NetFix (*.zip)|*.zip'
+            if ($dialog.ShowDialog() -ne [Windows.Forms.DialogResult]::OK) { return }
+            $task = if ($restore) { 'ImportSettings' } else { 'Backup' }
+            $info.Text = 'Проверка настроек…'
+            Start-GuiBackgroundTask $c $task 'Работа с резервной копией…' -AllowCancel:$false -Arguments @{
+                Restore=$restore; Path=$dialog.FileName; RunId=$c.Context.State.Id
+            } -WorkScript {
+                param($ctx, $argMap)
+                if (-not $ctx.State -or $ctx.State.Id -cne $argMap.RunId) { throw 'Установка изменилась. Обновите статус.' }
+                if ($argMap.Restore) {
+                    if (Import-NetFixBackup $argMap.Path $ctx) { return 'Настройки восстановлены. Прежний снимок сохранён.' }
+                    return 'Импорт отменён. Настройки не изменены.'
+                }
+                Export-NetFixBackup $argMap.Path $ctx
+                return "Личная копия сохранена. Не пересылайте файл $($argMap.Path)"
+            } -OnComplete {
+                param($ctrl, $result)
+                $ctrl.Controls['SettingsFeedbackText'].Text = [string]$result
+            } -OnError {
+                param($ctrl, $message)
+                $ctrl.Controls['SettingsFeedbackText'].Text = "Операция не завершена. $message"
+            }
+        } catch { $info.Text = "Ошибка выбора копии. $($_.Exception.Message)" }
+        finally { if ($dialog) { $dialog.Dispose() } }
+    }
+    $controls['BackupButton'].Add_Click($settingsHandler)
+    $controls['ImportSettingsButton'].Add_Click($settingsHandler)
+
+    $controls['RecoverNowButton'].Add_Click({
+        $c = ([Windows.Window]::GetWindow($this)).Tag
+        if ($c.RecoveryToken) { Invoke-GuiActionRepair -Ctrl $c }
+    })
     $controls['RepairButton'].Add_Click({
         $c = ([Windows.Window]::GetWindow($this)).Tag
         Invoke-GuiActionRepair -Ctrl $c
@@ -1656,67 +1802,52 @@ function New-NetFixGuiWindow {
                 -CancellationToken $token)
         } -OnComplete {
             param($ctrl, $snap)
-            if ($null -ne $snap) {
-                $ctrl.Controls['DiagnosticsResultsGrid'].ItemsSource = @(Get-GuiProp $snap 'Results' @())
-                $sum = Get-GuiProp $snap 'Summary' $null
-                if ($sum) {
-                    $ctrl.Controls['DiagnosticsSummaryText'].Text = "Снимок [$($snap.RunId)] ($($snap.Profile)): пройдено $($sum.PassedCount) из $($sum.TotalCount) • ср. задержка $($sum.AvgLatencyMs) мс • $($snap.ProxyStatus)"
-                }
-                Refresh-GuiSnapshots -Ctrl $ctrl
-                $hist = @(Get-GuiProp $ctrl.Context 'DiagnosticsHistory' @())
-                if ($hist.Count -ge 2) {
-                    $cmp = Compare-DiagnosticsRuns -SnapshotA $hist[$hist.Count - 2] -SnapshotB $hist[$hist.Count - 1]
-                    Show-GuiComparison -Ctrl $ctrl -Comparison $cmp -GridName 'ComparisonGrid' -SummaryName 'ComparisonSummaryText'
-                }
-            }
+            Show-GuiDiagnosticSnapshot $ctrl $snap
         }
     })
 
+    foreach ($selector in @('SnapshotASelector','SnapshotBSelector')) {
+        $controls[$selector].Add_SelectionChanged({
+            Show-GuiSelectedComparison ([Windows.Window]::GetWindow($this)).Tag
+        })
+    }
     $controls['CompareSnapshotsButton'].Add_Click({
-        $c = ([Windows.Window]::GetWindow($this)).Tag
-        $itemA = $c.Controls['SnapshotASelector'].SelectedItem
-        $itemB = $c.Controls['SnapshotBSelector'].SelectedItem
-        if ($null -eq $itemA -or $null -eq $itemB) {
-            [Windows.MessageBox]::Show($c.Window, 'Сначала выполните хотя бы два замера (или выберите оба снимка).', 'Нет снимков', [Windows.MessageBoxButton]::OK, [Windows.MessageBoxImage]::Information) | Out-Null
-            return
-        }
-        $cmp = Compare-DiagnosticsRuns -SnapshotA $itemA.Snapshot -SnapshotB $itemB.Snapshot
-        Show-GuiComparison -Ctrl $c -Comparison $cmp -GridName 'ComparisonGrid' -SummaryName 'ComparisonSummaryText'
+        Show-GuiSelectedComparison ([Windows.Window]::GetWindow($this)).Tag
     })
 
     $ctrl.Handlers.exportComparison = {
         param([string]$fmt, $c)
+        if ($c.IsBusy) { return }
+        Show-GuiSelectedComparison $c
         $cmp = $c.LastComparison
-        if ($null -eq $cmp) {
-            $itemA = $c.Controls['SnapshotASelector'].SelectedItem
-            $itemB = $c.Controls['SnapshotBSelector'].SelectedItem
-            if ($null -ne $itemA -and $null -ne $itemB) {
-                $cmp = Compare-DiagnosticsRuns -SnapshotA $itemA.Snapshot -SnapshotB $itemB.Snapshot
-                $c.LastComparison = $cmp
+        if (-not $cmp) { return }
+        $dlg = $null
+        try {
+            if ($fmt -in @('clipboard','summary')) {
+                $kind = if ($fmt -eq 'summary') { 'summary' } else { 'txt' }
+                [Windows.Clipboard]::SetText((Export-DiagnosticsComparison -Comparison $cmp -Format $kind))
+                $note = if ($kind -eq 'summary') { 'Скопирована сводка без адресов.' } else { 'Скопировано сравнение с адресами.' }
+                $c.Controls['OperationStatusText'].Text = $note
+                Append-GuiLogLine $c "[OK] $note"
+                return
             }
-        }
-        if ($null -eq $cmp) {
-            [Windows.MessageBox]::Show($c.Window, 'Нет данных сравнения для экспорта.', 'Экспорт', [Windows.MessageBoxButton]::OK, [Windows.MessageBoxImage]::Information) | Out-Null
-            return
-        }
-        if ($fmt -eq 'clipboard') {
-            $txt = Export-DiagnosticsComparison -Comparison $cmp -Format 'txt'
-            [Windows.Clipboard]::SetText($txt)
-            Append-GuiLogLine -Ctrl $c -Line '[OK] Сводка сравнения скопирована в буфер обмена.'
-            return
-        }
-        $dlg = [System.Windows.Forms.SaveFileDialog]::new()
-        $dlg.Filter = switch ($fmt) {
-            'csv'  { 'CSV (*.csv)|*.csv' }
-            'json' { 'JSON (*.json)|*.json' }
-            default { 'Текст (*.txt)|*.txt' }
-        }
-        $dlg.FileName = "netfix-comparison.$fmt"
-        if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
-            [void](Export-DiagnosticsComparison -Comparison $cmp -Format $fmt -OutPath $dlg.FileName)
-            Append-GuiLogLine -Ctrl $c -Line "[OK] Сравнение сохранено: $($dlg.FileName)"
-        }
+            $dlg = [System.Windows.Forms.SaveFileDialog]::new()
+            $dlg.Filter = switch ($fmt) {
+                'csv'  { 'CSV (*.csv)|*.csv' }
+                'json' { 'JSON (*.json)|*.json' }
+                default { 'Текст (*.txt)|*.txt' }
+            }
+            $dlg.FileName = "netfix-comparison.$fmt"
+            if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+                [void](Export-DiagnosticsComparison -Comparison $cmp -Format $fmt -OutPath $dlg.FileName)
+                Append-GuiLogLine $c "[OK] Сравнение сохранено: $($dlg.FileName)"
+            }
+        } catch {
+            $c.Controls['OperationStatusText'].Text = "Ошибка экспорта. $($_.Exception.Message)"
+            Append-GuiLogLine $c "[FAIL] $($c.Controls['OperationStatusText'].Text)"
+        } finally { if ($dlg) { $dlg.Dispose() } }
     }
+    $controls['ShareSummaryButton'].Add_Click({ $c = ([Windows.Window]::GetWindow($this)).Tag; & ($c.Handlers.exportComparison) 'summary' $c })
     $controls['ExportTxtButton'].Add_Click({ $c = ([Windows.Window]::GetWindow($this)).Tag; & ($c.Handlers.exportComparison) 'txt' $c })
     $controls['ExportCsvButton'].Add_Click({ $c = ([Windows.Window]::GetWindow($this)).Tag; & ($c.Handlers.exportComparison) 'csv' $c })
     $controls['ExportJsonButton'].Add_Click({ $c = ([Windows.Window]::GetWindow($this)).Tag; & ($c.Handlers.exportComparison) 'json' $c })
@@ -1766,7 +1897,7 @@ function New-NetFixGuiWindow {
             if ($null -eq $res) { return }
             $ctrl.Controls['TrialStatusText'].Text = [string](Get-GuiProp $res 'Reason' '')
             if ($res.Comparison) {
-                Show-GuiComparison -Ctrl $ctrl -Comparison $res.Comparison -GridName 'ComparisonGrid' -SummaryName 'ComparisonSummaryText'
+                Refresh-GuiSnapshots -Ctrl $ctrl -Latest
             }
             if ($res.Outcome -eq 'PendingDecision') {
                 $ctrl.PendingTrialProfile = $true
@@ -1994,7 +2125,7 @@ function New-NetFixGuiWindow {
         if ($hasActive -and -not (Test-GuiElevationOrPrompt -Ctrl $c)) { return }
         Start-GuiBackgroundTask -Ctrl $c -TaskName 'ApplyNetFixUpdate' -BusyMessage 'Скачивание и проверка обновления без VPN (codeload.github.com)...' -AllowCancel:$true -WorkScript {
             param($ctx, $argMap, $token, $onProgress)
-            $res = Invoke-NoVpnNetFixUpdate -Context $ctx -NoConfirm -OnProgress $onProgress -CancellationToken $token
+            $res = Invoke-NoVpnNetFixUpdate -Context $ctx -OnProgress $onProgress -CancellationToken $token
             if ($res.Mode -eq 'PendingApply' -and $res.PendingUpdateExec) {
                 $rc = Invoke-PendingNetFixUpdate -Context $ctx -GuiPrompt -CancellationToken $token -OnProgress $onProgress
                 if ($rc -eq 4) { return [pscustomobject]@{ Ok=$false; Mode='Cancelled'; UpToDate=$false; Message='Обновление отменено.' } }
@@ -2072,7 +2203,7 @@ function New-NetFixGuiWindow {
                 $ctrl.Controls['ZapretTrialStatusText'].Text = "Новый движок zapret запущен в пробном режиме (профиль $($sw.TargetProfile)). Проверьте результаты и выберите: Оставить или Откатить."
                 if ($sw.Comparison) {
                     Show-GuiComparison -Ctrl $ctrl -Comparison $sw.Comparison -GridName 'ZapretComparisonGrid' -SummaryName 'ComparisonSummaryText'
-                    Show-GuiComparison -Ctrl $ctrl -Comparison $sw.Comparison -GridName 'ComparisonGrid' -SummaryName 'ComparisonSummaryText'
+                    Refresh-GuiSnapshots -Ctrl $ctrl -Latest
                 }
                 Set-GuiBusyState -Ctrl $ctrl -Busy $false
             } else {

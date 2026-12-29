@@ -917,6 +917,7 @@ function Test-DnsServerSet {
         [string[]]$DohUrls = $script:DiagnosticsDefaultResolvers,
         [string[]]$UdpServers = $script:DiagnosticsDefaultUdpDns,
         [switch]$IncludeSystemDns,
+        [switch]$SkipBrowserPolicies,
         [string]$CustomDomain = 'www.youtube.com',
         [int]$DohTimeoutMs = 5000,
         [int]$UdpTimeoutMs = 3000,
@@ -1029,6 +1030,7 @@ function Test-DnsServerSet {
         }
     }
 
+    if ($SkipBrowserPolicies) { return $results.ToArray() }
     $policyChecks = @(Test-ConfiguredBrowserDoh -Context $Context -ProbeCache $dohCache -Detailed -CancellationToken $CancellationToken)
     foreach ($pc in $policyChecks) {
         $results.Add($pc)
@@ -1393,6 +1395,53 @@ function Get-NetFixProxyBanner {
     return 'Системный прокси не активен — проверки идут напрямую'
 }
 
+function Invoke-NetFixQuickCheck {
+    param($Context, $CancellationToken = $null, [scriptblock]$OnProgress = $null)
+    if ($CancellationToken) { $CancellationToken.ThrowIfCancellationRequested() }
+    $status = Get-NetFixStatus $Context
+    $message = [Collections.Generic.List[string]]::new()
+    $message.Add($(switch ($status.InstallStatus) {
+        'Running'          { "Служба работает ($($status.Profile))." }
+        'Stopped'          { 'Служба остановлена. Если она нужна, нажмите «Запустить службу».' }
+        'NotInstalled'     { 'NetFix не установлен.' }
+        'PendingOperation' { 'Сначала завершите пробу или выполните восстановление.' }
+        default            { 'Не удалось подтвердить состояние службы. Проверьте журнал.' }
+    }))
+    $mode = if ($Context.IsSandbox) { 'TEST' } else { Get-NetFixConnectionMode }
+    if ($mode -eq 'CONFLICT') {
+        $message.Add('Обнаружено несколько туннелей. Проверьте активные подключения VPN.')
+    } elseif ($mode -eq 'UNKNOWN') {
+        $message.Add('Маршрут не определён. Проверьте активное подключение.')
+    } elseif ($mode -in @('TUN','PROXY','TUN+PROXY')) {
+        $message.Add("Режим $mode. Прямые проверки могут отличаться от работы браузера.")
+    }
+    $snapshot = $null
+    if ($Context.Offline) {
+        $message.Add('Автономный режим. Сетевые запросы пропущены.')
+    } else {
+        $options = @{
+            CustomDomain='example.com'; IncludeSystemDns=$true; DohUrls=@(); UdpServers=@()
+            SkipBrowserPolicies=$true; SkipSteamWorkshop=$true; SkipDiscordUdp=$true
+            HttpsTargets=@('https://example.com/','https://discord.com/','https://www.youtube.com/','https://steamcommunity.com/')
+            HttpTimeoutMs=3500; CancellationToken=$CancellationToken; OnProgress=$OnProgress
+        }
+        $snapshot = Invoke-BatchDiagnostics -Context $Context @options
+        if ($CancellationToken) { $CancellationToken.ThrowIfCancellationRequested() }
+        $dns = @($snapshot.Results | Where-Object { $_.Category -eq 'DNS' -and $_.Ok })
+        $web = @($snapshot.Results | Where-Object { $_.Category -eq 'HTTPS' })
+        $failed = @($web | Where-Object { -not $_.Ok })
+        if (-not $dns.Count) { $message.Add('Системный DNS не подтвердил адрес example.com. Откройте полную диагностику DNS.') }
+        if ($web.Count -and -not $failed.Count) {
+            $message.Add("Ответили все сайты ($($web.Count)). Если проблема осталась, проверьте само приложение.")
+        } elseif (-not $web.Count -or $failed.Count -eq $web.Count) {
+            $message.Add('Нет успешных HTTPS-ответов. Проверьте подключение и доступ к контрольному сайту.')
+        } else {
+            $message.Add('Нет ответа от ' + (($failed | ForEach-Object { $_.Label }) -join ', ') + '. Подробности во вкладке диагностики.')
+        }
+    }
+    return [pscustomobject]@{ Message=($message -join ' '); Snapshot=$snapshot; Mode=$mode }
+}
+
 function Invoke-BatchDiagnostics {
     [CmdletBinding()]
     param(
@@ -1411,6 +1460,7 @@ function Invoke-BatchDiagnostics {
         [int]$DnsTimeoutMs = 3000,
         [int]$StunTimeoutMs = 3000,
         [switch]$IncludeSystemDns,
+        [switch]$SkipBrowserPolicies,
         [switch]$SkipSteamWorkshop,
         [switch]$SkipDiscordUdp,
         [scriptblock]$OnProgress = $null,
@@ -1468,7 +1518,7 @@ function Invoke-BatchDiagnostics {
         -Context $Context `
         -DohUrls $DohUrls `
         -UdpServers $UdpServers `
-        -IncludeSystemDns:$IncludeSystemDns `
+        -SkipBrowserPolicies:$SkipBrowserPolicies -IncludeSystemDns:$IncludeSystemDns `
         -CustomDomain $CustomDomain `
         -DohTimeoutMs ([Math]::Max($DnsTimeoutMs, 5000)) `
         -UdpTimeoutMs $DnsTimeoutMs `
@@ -1544,8 +1594,8 @@ function Invoke-BatchDiagnostics {
     $passedCount = @($resArr | Where-Object { $_.Ok }).Count
     $totalCount = $resArr.Count
     $failedCount = $totalCount - $passedCount
-    $okLat = @($resArr | Where-Object { $_.Ok -and $_.LatencyMs -ge 0 } | ForEach-Object { [int]$_.LatencyMs })
-    $avgMs = if ($okLat.Count -gt 0) { [int][Math]::Round(($okLat | Measure-Object -Average).Average) } else { 0 }
+    $okLat = @($resArr | Where-Object { $_.Ok -and $null -ne $_.LatencyMs -and $_.LatencyMs -ge 0 } | ForEach-Object { [int]$_.LatencyMs })
+    $avgMs = if ($okLat.Count -gt 0) { [int][Math]::Round(($okLat | Measure-Object -Average).Average) } else { $null }
 
     $snapshot = [pscustomobject]@{
         RunId         = [guid]::NewGuid().ToString('N').Substring(0, 8)
@@ -1596,6 +1646,20 @@ function Get-DiagCompareKey {
     return "$cat|$trn|$tgt|$browser|$domain|$requestKey"
 }
 
+function Get-DiagLatency {
+    param($Item)
+    $v = Get-DiagProp $Item 'LatencyMs' $null
+    if ($null -ne $v -and $v -ge 0) { return [int]$v }
+    return $null
+}
+
+function Format-DiagTime {
+    param($Value, [switch]$Delta)
+    if ($null -eq $Value -or (-not $Delta -and $Value -lt 0)) { return 'нет данных' }
+    if ($Delta -and $Value -gt 0) { return "+$Value мс" }
+    return "$Value мс"
+}
+
 function Compare-DiagnosticsRuns {
     [CmdletBinding()]
     param(
@@ -1638,9 +1702,11 @@ function Compare-DiagnosticsRuns {
         $bOk = if ($null -ne $b) { [bool](Get-DiagProp $b 'Ok' $false) } else { $false }
         $aStatus = if ($null -ne $a) { [string](Get-DiagProp $a 'Status' $(if ($aOk) { 'OK' } else { 'FAIL' })) } else { 'НЕТ' }
         $bStatus = if ($null -ne $b) { [string](Get-DiagProp $b 'Status' $(if ($bOk) { 'OK' } else { 'FAIL' })) } else { 'НЕТ' }
-        $aMs = if ($null -ne $a) { [int](Get-DiagProp $a 'LatencyMs' -1) } else { -1 }
-        $bMs = if ($null -ne $b) { [int](Get-DiagProp $b 'LatencyMs' -1) } else { -1 }
-        $deltaMs = if ($aMs -ge 0 -and $bMs -ge 0) { $bMs - $aMs } else { 0 }
+        # Ноль — реальный результат. Пропущенный замер не участвует в арифметике.
+        $aMs = Get-DiagLatency $a
+        $bMs = Get-DiagLatency $b
+        $hasTiming = $null -ne $aMs -and $null -ne $bMs
+        $deltaMs = if ($hasTiming) { $bMs - $aMs } else { $null }
         $aBytes = if ($null -ne $a) { [int](Get-DiagProp $a 'BytesRead' 0) } else { 0 }
         $bBytes = if ($null -ne $b) { [int](Get-DiagProp $b 'BytesRead' 0) } else { 0 }
         $aNote = if ($null -ne $a) { [string](Get-DiagProp $a 'Note' '') } else { '' }
@@ -1658,10 +1724,10 @@ function Compare-DiagnosticsRuns {
                 $verdict = 'Без изменений'
                 $unchanged++
             } else {
-                if ($aMs -ge 0 -and $bMs -ge 0 -and $bMs -gt ($aMs * 1.35) -and ($bMs - $aMs) -gt 300) {
+                if ($hasTiming -and $bMs -gt ($aMs * 1.35) -and ($bMs - $aMs) -gt 300) {
                     $verdict = 'Ухудшение'
                     $degraded++
-                } elseif ($aMs -ge 0 -and $bMs -ge 0 -and $aMs -gt ($bMs * 1.35) -and ($aMs - $bMs) -gt 300) {
+                } elseif ($hasTiming -and $aMs -gt ($bMs * 1.35) -and ($aMs - $bMs) -gt 300) {
                     $verdict = 'Улучшение'
                     $improved++
                 } else {
@@ -1722,7 +1788,7 @@ function Export-DiagnosticsComparison {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)]$Comparison,
-        [ValidateSet('txt', 'csv', 'json')][string]$Format = 'txt',
+        [ValidateSet('txt', 'csv', 'json', 'summary')][string]$Format = 'txt',
         [string]$OutPath = ''
     )
 
@@ -1732,12 +1798,35 @@ function Export-DiagnosticsComparison {
     $sum = Get-DiagProp $Comparison 'Summary' $null
 
     $text = ''
-    if ($Format -eq 'json') {
+    if ($Format -eq 'summary') {
+        # Только числа и постоянные подписи. Никаких полей из URI, журналов или настроек ПК.
+        $sb = [Text.StringBuilder]::new()
+        [void]$sb.AppendLine('NetFix · обезличенная сводка')
+        foreach ($pair in @(@('До', $snapA), @('После', $snapB))) {
+            $rows = @(Get-DiagProp $pair[1] 'Results' @())
+            $passed = @($rows | Where-Object { $_.Ok }).Count
+            [void]$sb.AppendLine("$($pair[0]) — успешно $passed из $($rows.Count)")
+            foreach ($cat in @('DNS','HTTPS','DiscordUDP','SteamWorkshop','Target','Control')) {
+                $part = @($rows | Where-Object { $_.Category -eq $cat })
+                if (-not $part.Count) { continue }
+                $ok = @($part | Where-Object { $_.Ok }).Count
+                [void]$sb.AppendLine("  $cat — $ok из $($part.Count)")
+            }
+        }
+        foreach ($label in @('Восстановление','Улучшение','Без изменений','Ухудшение','Отказ','Нет пары')) {
+            $count = @($items | Where-Object { $_.Verdict -eq $label }).Count
+            if ($count) { [void]$sb.AppendLine("$label — $count") }
+        }
+        $text = $sb.ToString()
+    } elseif ($Format -eq 'json') {
         $public = $Comparison.PSObject.Copy()
         foreach ($field in @('SnapshotA','SnapshotB')) {
             if ($null -ne $public.$field) {
                 $snap = $public.$field.PSObject.Copy()
                 $snap.Results = @($snap.Results | Select-Object -Property * -ExcludeProperty RequestKey)
+                foreach ($row in $snap.Results) {
+                    if ($row.PSObject.Properties['LatencyMs']) { $row.LatencyMs = Get-DiagLatency $row }
+                }
                 $public.$field = $snap
             }
         }
@@ -1774,9 +1863,9 @@ function Export-DiagnosticsComparison {
         }
         [void]$sb.AppendLine(('=' * 90))
         foreach ($it in $items) {
-            $deltaStr = if ($it.DeltaMs -gt 0) { "+$($it.DeltaMs) мс" } else { "$($it.DeltaMs) мс" }
+            $deltaStr = Format-DiagTime $it.DeltaMs -Delta
             [void]$sb.AppendLine("$($it.Label) [$($it.Category)/$($it.Transport)] ($($it.Target))")
-            [void]$sb.AppendLine("  До: $($it.BeforeStatus) ($($it.BeforeMs) мс, $($it.BeforeBytes) Б) -> После: $($it.AfterStatus) ($($it.AfterMs) мс, $($it.AfterBytes) Б) | Дельта: $deltaStr | Вердикт: $($it.Verdict)")
+            [void]$sb.AppendLine("  До: $($it.BeforeStatus) ($(Format-DiagTime $it.BeforeMs), $($it.BeforeBytes) Б) -> После: $($it.AfterStatus) ($(Format-DiagTime $it.AfterMs), $($it.AfterBytes) Б) | Дельта: $deltaStr | Вердикт: $($it.Verdict)")
         }
         $text = $sb.ToString()
     }
@@ -1838,7 +1927,7 @@ function Invoke-TrialProbeSeries {
             }
             $latencies.Add([int]$r.LatencyMs)
         }
-        $medianMs = if ($allOk -and $latencies.Count -eq 3) { Get-NetFixSampleMedian $latencies.ToArray() } else { -1 }
+        $medianMs = if ($allOk -and $latencies.Count -eq 3) { Get-NetFixSampleMedian $latencies.ToArray() } else { $null }
         $results.Add([pscustomobject]@{
             Ok         = $allOk
             Status     = $(if ($allOk) { 'OK' } else { 'FAIL' })
@@ -1859,8 +1948,8 @@ function Invoke-TrialProbeSeries {
 
     $arr = @($results.ToArray())
     $passed = @($arr | Where-Object { $_.Ok }).Count
-    $okLat = @($arr | Where-Object { $_.Ok -and $_.LatencyMs -ge 0 } | ForEach-Object { [int]$_.LatencyMs })
-    $avg = if ($okLat.Count -gt 0) { [int][Math]::Round(($okLat | Measure-Object -Average).Average) } else { 0 }
+    $okLat = @($arr | Where-Object { $_.Ok -and $null -ne $_.LatencyMs -and $_.LatencyMs -ge 0 } | ForEach-Object { [int]$_.LatencyMs })
+    $avg = if ($okLat.Count -gt 0) { [int][Math]::Round(($okLat | Measure-Object -Average).Average) } else { $null }
 
     $snapshot = [pscustomobject]@{
         RunId         = [guid]::NewGuid().ToString('N').Substring(0, 8)
