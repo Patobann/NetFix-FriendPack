@@ -2,6 +2,22 @@
 
 Пилотная версия 2.2.0 для Windows 10 (1607 и новее) и Windows 11 x64. Оболочка управляет службой `NetFixFriendPack2` на базе zapret2, профилями, списками сайтов и отдельными настройками DNS браузеров. Она не предоставляет VPN и не меняет внешний IP. Перед установкой прочитайте [памятку пилота](PILOT-RU.md).
 
+[**Скачать NetFix FriendPack 2.2.0 для Windows x64**](https://github.com/Patobann/NetFix-FriendPack/releases/download/v2.2.0/NetFix-FriendPack-2.2.0.zip) · [Файлы выпуска и подпись](https://github.com/Patobann/NetFix-FriendPack/releases/tag/v2.2.0)
+
+## Проверка подписи перед запуском
+
+Начиная с 2.2.0 GitHub Actions подписывает сведения о происхождении готового ZIP, `.zip.sha256`, `SHA256SUMS.txt` и `release.json`. Выберите `NetFix-FriendPack-2.2.0.zip` в разделе **Assets**. Автоматические архивы `Source code` содержат исходники и имеют другие хеши.
+
+Для проверки нужен [GitHub CLI](https://cli.github.com/). Откройте PowerShell в папке загрузки и выполните команду до распаковки.
+
+```powershell
+gh attestation verify .\NetFix-FriendPack-2.2.0.zip --repo Patobann/NetFix-FriendPack --signer-workflow Patobann/NetFix-FriendPack/.github/workflows/release.yml --source-ref refs/tags/v2.2.0 --deny-self-hosted-runners
+```
+
+Команда проверяет подпись, репозиторий, файл процесса сборки, тег и использование сервера GitHub. Для привязки к конкретному коммиту добавьте `--source-digest` с полным хешем, как в описании выпуска. Если скачали подпись отдельно, добавьте `--bundle .\NetFix-FriendPack-2.2.0.sigstore.json`. Для [полностью автономной проверки](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/verify-attestations-offline) заранее сохраните также корни доверия. При ошибке проверки не запускайте пакет.
+
+Такая подпись подтверждает происхождение сборки. Она не даёт сценариям сертификат издателя Windows (Authenticode). `UPDATE.bat` в 2.2.0 по-прежнему проверяет архив тега по `SHA256SUMS.txt` через GitHub API без проверки Sigstore. Для проверки подписи используйте готовый ZIP и команду выше.
+
 ## Быстрый старт
 
 1. Распакуйте весь ZIP в отдельную обычную папку на локальном диске. Запуск из архива, каталога `Temp` или сетевой папки не поддерживается. Сохраните исходный дистрибутив и свои списки.
@@ -104,7 +120,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Compatibility.Of
 git diff --check
 ```
 
-Для следующего выпуска укажите `-Version X.Y.Z -Repo owner/repo` при сборке с `-UpdateSourceFiles`. Проверьте и зафиксируйте обновлённые файлы перед созданием тега. GitHub Actions при ручном запуске сохраняет артефакт. При отправке тега `vX.Y.Z` публикация требует успешных проверок и совпадения хеша `SHA256SUMS.txt` с `release.json`.
+Для следующего выпуска укажите `-Version X.Y.Z -Repo owner/repo` при сборке с `-UpdateSourceFiles`. Проверьте и зафиксируйте обновлённые файлы перед созданием тега. Порядок файлов и даты внутри ZIP фиксированы для повторяемой сборки. Вручную запущенный [процесс выпуска](.github/workflows/release.yml) сохраняет тестовую сборку без подписи и публикации.
+
+При создании тега `vX.Y.Z` GitHub Actions сверяет `SHA256SUMS.txt` с `release.json` после тестов. Отдельное задание подписывает файлы через [GitHub Artifact Attestations](https://docs.github.com/en/actions/concepts/security/artifact-attestations) и добавляет файл `.sigstore.json`. Перед публикацией проверяются все четыре файла, происхождение сборки и соответствие тега коммиту. В публичном проекте запись о подписи попадает в открытый журнал Sigstore. Личный ключ на компьютере разработчика не требуется.
 
 При отправке ветки и создании или обновлении pull request процесс `Windows checks` проверяет целостность, Pester, сборку и миграции. Публикация релиза в эти проверки не входит.
 

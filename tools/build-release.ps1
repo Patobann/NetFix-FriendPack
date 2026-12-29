@@ -239,10 +239,24 @@ try {
     # 9. Create ZIP, .sha256, and release.json
     $zipName = "NetFix-FriendPack-$Version.zip"
     $zipPath = Join-Path $OutDir $zipName
+    Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zipTmp = $zipPath + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
     try {
-        [IO.Compression.ZipFile]::CreateFromDirectory($stageParent, $zipTmp, [IO.Compression.CompressionLevel]::Optimal, $false)
+        # Упорядоченная запись и одна дата для всех элементов исключают зависимость от времени checkout.
+        $fileTime = [DateTimeOffset]::new(2000,1,1,0,0,0,[TimeSpan]::Zero)
+        $zip = [IO.Compression.ZipFile]::Open($zipTmp, [IO.Compression.ZipArchiveMode]::Create)
+        try {
+            foreach ($rel in ($allFiles + @('SHA256SUMS.txt'))) {
+                $entry = $zip.CreateEntry("$folderName/$rel", [IO.Compression.CompressionLevel]::Optimal)
+                $entry.LastWriteTime = $fileTime
+                $source = [IO.File]::OpenRead((Join-Path $stagePack $rel))
+                try {
+                    $target = $entry.Open()
+                    try { $source.CopyTo($target) } finally { $target.Dispose() }
+                } finally { $source.Dispose() }
+            }
+        } finally { $zip.Dispose() }
         if ([IO.File]::Exists($zipPath)) { [IO.File]::Replace($zipTmp, $zipPath, [NullString]::Value) }
         else { [IO.File]::Move($zipTmp, $zipPath) }
     } finally {

@@ -359,13 +359,17 @@ Describe 'R1 + R4: Кодировка, профили, списки, жизне�
 
     Context 'Сборка релиза tools/build-release.ps1 во временный OutDir' {
 
-        It 'собирает релизный архив, проверяет SHA256SUMS.txt (включая GUI.bat и все scripts/*.ps1) и release.json, не загрязняя dist/' {
+        It 'создаёт воспроизводимый ZIP и сверяет его с SHA256SUMS.txt и release.json, не загрязняя dist/' {
             $tempOut = Join-Path ([IO.Path]::GetTempPath()) ('netfix-build-test-' + [guid]::NewGuid().ToString('N'))
             $buildScript = Join-Path $repoRoot 'tools\build-release.ps1'
             $psExe = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
-            try {
-                $proc = Start-Process -FilePath $psExe -ArgumentList ('-NoLogo -NoProfile -ExecutionPolicy Bypass -File "' + $buildScript + '" -OutDir "' + $tempOut + '"') -NoNewWindow -PassThru -Wait
+            $buildArchive = {
+                param([string]$Destination)
+                $proc = Start-Process -FilePath $psExe -ArgumentList ('-NoLogo -NoProfile -ExecutionPolicy Bypass -File "' + $buildScript + '" -OutDir "' + $Destination + '"') -NoNewWindow -PassThru -Wait
                 try { $proc.ExitCode | Should Be 0 } finally { $proc.Dispose() }
+            }
+            try {
+                & $buildArchive $tempOut
 
                 $manifestPath = Join-Path $tempOut 'release.json'
                 $manifestPath | Should Exist
@@ -394,6 +398,20 @@ Describe 'R1 + R4: Кодировка, профили, списки, жизне�
                     } finally {
                         $sr.Dispose()
                     }
+                    $sumsText | Should BeExactly ([IO.File]::ReadAllText((Join-Path $repoRoot 'SHA256SUMS.txt')))
+                    $expected = @($sumsText -split '\r?\n' | Where-Object { $_ })
+                    $arch.Entries.Count | Should Be ($expected.Count + 1)
+                    $folder = [IO.Path]::GetFileNameWithoutExtension($manifest.asset)
+                    for ($i = 0; $i -lt $expected.Count; $i++) {
+                        $hash, $relative = $expected[$i] -split '  ', 2
+                        $entry = $arch.Entries[$i]
+                        $entry.FullName | Should BeExactly "$folder/$relative"
+                        $stream = $entry.Open()
+                        try {
+                            (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash | Should Be $hash
+                        } finally { $stream.Dispose() }
+                    }
+                    $sumsEntry.FullName | Should BeExactly "$folder/SHA256SUMS.txt"
                     $sumsText | Should Match '(?m)\sGUI\.bat\r?$'
                     $sumsText | Should Match '(?m)\sPILOT-RU\.md\r?$'
                     $sumsText | Should Not Match '(?m)\s(?:tools|tests)/'
@@ -406,6 +424,11 @@ Describe 'R1 + R4: Кодировка, профили, списки, жизне�
                 } finally {
                     $arch.Dispose()
                 }
+
+                # Изменение времени создания манифеста не должно менять байты ZIP.
+                $secondOut = Join-Path $tempOut 'повторная сборка'
+                & $buildArchive $secondOut
+                (Get-FileSha256 (Join-Path $secondOut $manifest.asset)) | Should Be $manifest.sha256
             } finally {
                 if ([IO.Directory]::Exists($tempOut)) {
                     Remove-Item -LiteralPath $tempOut -Recurse -Force -ErrorAction SilentlyContinue
