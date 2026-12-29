@@ -1385,14 +1385,14 @@ function Get-NetFixProxyBanner {
             $info = $pp.GetActiveProxy()
             $enabled = [bool](Get-DiagProp $info 'ProxyEnable' $false)
             $srv = Format-NetFixProxyAddress (Get-DiagProp $info 'ProxyServer' '')
-            if ($enabled) { return "ProxyEnable=1 ($srv) — проверки идут напрямую мимо прокси" }
+            if ($enabled) { return "В Windows включён прокси ($srv). NetFix проверяет сайты без него." }
             foreach ($key in @('EnvHttpsProxy','EnvHttpProxy')) {
                 $addr = Format-NetFixProxyAddress (Get-DiagProp $info $key '')
-                if ($addr) { return "ENV proxy ($addr) — проверки идут напрямую мимо прокси" }
+                if ($addr) { return "В настройках окружения указан прокси ($addr). NetFix проверяет сайты без него." }
             }
         } catch {}
     }
-    return 'Системный прокси не активен — проверки идут напрямую'
+    return 'NetFix проверяет сайты напрямую, без прокси.'
 }
 
 function Invoke-NetFixQuickCheck {
@@ -1415,7 +1415,7 @@ function Invoke-NetFixQuickCheck {
     } elseif ($mode -eq 'UNKNOWN') {
         $message.Add('Маршрут не определён. Проверьте активное подключение.')
     } elseif ($mode -in @('TUN','PROXY','TUN+PROXY')) {
-        $message.Add("Режим $mode. Прямые проверки могут отличаться от работы браузера.")
+        $message.Add('При подключении через VPN или прокси результат проверки может отличаться от того, что вы видите в браузере.')
     }
     $snapshot = $null
     if ($Context.Offline) {

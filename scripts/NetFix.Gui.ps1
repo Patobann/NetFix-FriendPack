@@ -152,9 +152,9 @@ function Set-GuiBusyState {
             $st.Text = $StatusText
         } elseif (-not $Busy) {
             if ($pendingZapret) {
-                $st.Text = 'Ожидается решение по новому zapret: оставить или откатить'
+                $st.Text = 'Проверьте связь и выберите, оставить ли новый zapret'
             } elseif ($pendingProfile) {
-                $st.Text = 'Ожидается решение по пробному профилю: оставить или откатить'
+                $st.Text = 'Проверьте связь и выберите, оставить ли новый профиль'
             } else {
                 $st.Text = 'Готово'
             }
@@ -173,7 +173,7 @@ function Test-GuiElevationOrPrompt {
     }
     $res = [Windows.MessageBox]::Show(
         $Ctrl.Window,
-        "Для изменения системной службы, профилей, списков или DNS-политик требуются права администратора.`r`n`r`nПерезапустить графический интерфейс от имени администратора?",
+        "Для этого действия нужны права администратора. Перезапустить NetFix?`r`n`r`nЕсли согласны, подтвердите запрос Windows и повторите действие в новом окне.",
         'Требуются права администратора',
         [Windows.MessageBoxButton]::YesNo,
         [Windows.MessageBoxImage]::Question
@@ -662,7 +662,7 @@ function Refresh-GuiUserListEditor {
     $canEdit = $Ctrl.Context.IsSandbox -or $Ctrl.LastStatus.IsElevated
     $ed.IsReadOnly = $isReadOnly -or -not $active -or -not $canEdit
     if ($active -and -not $isReadOnly -and -not $canEdit) {
-        $warnTb.Text = 'Для редактирования сначала нажмите «Перезапустить от администратора».'
+        $warnTb.Text = 'Для редактирования нажмите «Повысить права» и подтвердите запрос Windows.'
     }
     $saveBtn.IsEnabled = (-not $ed.IsReadOnly -and -not $Ctrl.IsBusy -and -not $Ctrl.PendingTrialProfile -and -not $Ctrl.PendingZapretTrial)
 }
@@ -714,11 +714,18 @@ function Refresh-GuiStatus {
     } elseif ($st.ProxyStatus -and $st.ProxyStatus.DisplayText) {
         [string]$st.ProxyStatus.DisplayText
     } else {
-        'Системный прокси не активен — проверки идут напрямую'
+        'NetFix проверяет сайты напрямую, без прокси.'
     }
     if (-not $ctx.IsSandbox) {
         $mode = Get-NetFixConnectionMode
-        $proxyBanner = "Сеть $mode. Диагностика проверяет прямой путь. " + $proxyBanner
+        $routeHint = switch ($mode) {
+            'CONFLICT' { 'Обнаружено несколько сетевых туннелей. Проверьте подключения VPN. ' }
+            'UNKNOWN' { 'Не удалось определить маршрут. ' }
+            'TUN' { 'Обнаружен сетевой туннель. ' }
+            'TUN+PROXY' { 'Обнаружен сетевой туннель. ' }
+            default { '' }
+        }
+        $proxyBanner = $routeHint + $proxyBanner
     }
     $proxyBannerTb = $Ctrl.Controls['ProxyStatusBannerText']
     if ($null -ne $proxyBannerTb) { $proxyBannerTb.Text = $proxyBanner }
@@ -741,7 +748,7 @@ function Refresh-GuiStatus {
         'Changing'     { 'Дождитесь окончания операции. Статус обновится автоматически.' }
         'Paused'       { 'Служба приостановлена. Проверьте её состояние в оснастке служб Windows.' }
         'Stopped'      { 'Нажмите «Запустить службу», затем проверьте связь в приложении. Если служба снова остановится, откройте журнал.' }
-        'NotInstalled' { 'Для первого запуска нажмите «Установить / Обновить службу». Windows запросит права администратора. Быстрая проверка доступна и до установки.' }
+        'NotInstalled' { 'Нажмите «Установить / Обновить службу». Если Windows запросит права администратора, подтвердите запрос и нажмите кнопку ещё раз в новом окне.' }
         default        { 'Обновите статус и проверьте журнал. Откройте «Все функции», чтобы увидеть подробности и варианты восстановления.' }
     }
     $statusBadge = $Ctrl.Controls['StatusBadgeText']
@@ -1380,7 +1387,7 @@ function New-NetFixGuiWindow {
         <!-- Proxy Status Banner -->
         <Border Grid.Row="1" Background="{DynamicResource TintBrush}" BorderBrush="{DynamicResource TintBorderBrush}" BorderThickness="1" CornerRadius="6" Padding="10,6" Margin="0,0,0,8">
             <DockPanel>
-                <TextBlock DockPanel.Dock="Left" Text="Маршрут проверок   " FontWeight="SemiBold" Foreground="{DynamicResource InfoBrush}"/>
+                <TextBlock DockPanel.Dock="Left" Text="Проверка сети   " FontWeight="SemiBold" Foreground="{DynamicResource InfoBrush}"/>
                 <TextBlock TextWrapping="Wrap" x:Name="ProxyStatusBannerText" Text="Определение системного прокси..." Foreground="{DynamicResource DeepInfoBrush}"/>
             </DockPanel>
         </Border>
@@ -1400,14 +1407,14 @@ function New-NetFixGuiWindow {
                         <Border Style="{StaticResource CardStyle}">
                             <DockPanel>
                                 <Button x:Name="QuickCheckButton" DockPanel.Dock="Left" Content="Быстрая проверка" Style="{StaticResource PrimaryButton}" Margin="0,0,14,0" VerticalAlignment="Center"/>
-                                <TextBlock x:Name="QuickCheckText" Text="Служба, сеть, системный DNS и прямые HTTPS-запросы к example.com, Discord, YouTube и Steam." TextWrapping="Wrap" VerticalAlignment="Center"/>
+                                <TextBlock x:Name="QuickCheckText" Text="Покажет состояние NetFix и проверит доступ к example.com, Discord, YouTube и Steam." TextWrapping="Wrap" VerticalAlignment="Center"/>
                             </DockPanel>
                         </Border>
                         <Border x:Name="SimpleHint" Style="{StaticResource CardStyle}" Background="{DynamicResource TintBrush}" BorderBrush="{DynamicResource TintBorderBrush}" Padding="18,16">
                             <StackPanel>
                                 <TextBlock x:Name="SimpleTitle" FontSize="18" FontWeight="SemiBold" Foreground="{DynamicResource DeepInfoBrush}"/>
                                 <TextBlock x:Name="SimpleAdvice" Margin="0,5,0,8" TextWrapping="Wrap" FontSize="14"/>
-                                <TextBlock Text="Профили, обновления, резервные копии и удаление доступны через «Все функции»." Foreground="{DynamicResource MutedBrush}" TextWrapping="Wrap"/>
+                                <TextBlock Text="Чтобы сменить профиль, обновить или удалить NetFix, нажмите «Все функции»." Foreground="{DynamicResource MutedBrush}" TextWrapping="Wrap"/>
                             </StackPanel>
                         </Border>
                         <Border x:Name="TechnicalPanel" Style="{StaticResource CardStyle}">
@@ -1454,7 +1461,7 @@ function New-NetFixGuiWindow {
 
                         <Border Style="{StaticResource CardStyle}">
                             <StackPanel>
-                                <TextBlock Text="Управление службой NetFixFriendPack2" FontSize="15" FontWeight="SemiBold" Margin="0,0,0,10"/>
+                                <TextBlock Text="Управление NetFix" FontSize="15" FontWeight="SemiBold" Margin="0,0,0,10"/>
                                 <WrapPanel>
                                     <Button x:Name="RefreshStatusButton" Content="Обновить статус" Style="{StaticResource ModernButton}" Margin="0,0,8,8"/>
                                     <Button x:Name="InstallButton" Content="Установить / Обновить службу" Style="{StaticResource PrimaryButton}" Margin="0,0,8,8"/>
@@ -1463,7 +1470,7 @@ function New-NetFixGuiWindow {
                                     <Button x:Name="RepairButton" Content="Проверить целостность" Style="{StaticResource ModernButton}" Margin="0,0,8,8"/>
                                     <Button x:Name="UndoButton" Content="Удалить и откатить (UNDO)" Style="{StaticResource DangerButton}" Margin="0,0,8,8"/>
                                 </WrapPanel>
-                                <TextBlock Text="Примечание: программа не является VPN, не добавляет корневые сертификаты и не меняет системный DNS сетевого адаптера. В обычном режиме без UAC доступны диагностика и просмотр профилей."
+                                <TextBlock Text="Проверить подключение и посмотреть профили можно без прав администратора. NetFix не меняет внешний IP-адрес."
                                            Foreground="{DynamicResource SoftBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,4,0,0"/>
                             </StackPanel>
                         </Border>
@@ -1522,7 +1529,7 @@ function New-NetFixGuiWindow {
                                 <Button x:Name="RunBatchDiagButton" Content="Проверить всё" Style="{StaticResource PrimaryButton}" VerticalAlignment="Bottom" Margin="0,0,8,4"/>
                                 <Button x:Name="CancelDiagButton" Content="Отмена" Style="{StaticResource DangerButton}" IsEnabled="False" VerticalAlignment="Bottom" Margin="0,0,0,4"/>
                             </WrapPanel>
-                            <TextBlock x:Name="AdvancedProbeNote" Text="Проверяются DoH, открытый DNS по UDP/53, HTTPS до 32 КиБ, Steam Workshop и STUN без прокси. Голос в Discord проверьте звонком."
+                            <TextBlock x:Name="AdvancedProbeNote" Text="Проверка обращается к сайтам и DNS-серверам напрямую, без прокси. Часть DNS-запросов не зашифрована. Видео и звонки проверьте в самом приложении."
                                        Foreground="{DynamicResource MutedBrush}" FontSize="12" TextWrapping="Wrap"/>
                             <TextBlock x:Name="DiagnosticsSummaryText" Text="Для первого замера нажмите «Быстрая проверка» на вкладке обзора."
                                        Foreground="{DynamicResource MutedBrush}" FontSize="12" TextWrapping="Wrap"/>

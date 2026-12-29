@@ -253,6 +253,13 @@ Describe 'R2: Прямая диагностика DPI, DNS, Steam Workshop, Disc
                     -DnsTimeoutMs 2000 `
                     -StunTimeoutMs 2000
 
+                $failed = @($snap1.Results | Where-Object { -not $_.Ok })
+                if ($failed.Count -ne 1 -or $failed[0].Category -ne 'HTTPS' -or $failed[0].HttpCode -ne 500) {
+                    $detail = foreach ($probe in $failed) {
+                        "$($probe.Category)/$($probe.Transport) $($probe.ErrorKind) $($probe.LatencyMs) ms — $($probe.Note)"
+                    }
+                    throw ("Ожидался только HTTP 500 от /target. Ответы с ошибками: " + ($detail -join ' | '))
+                }
                 $snap1.Profile | Should Be 'General'
                 $snap1.Summary.TotalCount | Should Be 5
                 $snap1.Summary.PassedCount | Should Be 4
@@ -326,6 +333,9 @@ Describe 'R2: Прямая диагностика DPI, DNS, Steam Workshop, Disc
                         -WorkshopUriOverride "$($srv2.BaseUrl)/workshop/" `
                         -StunHost '127.0.0.1' `
                         -StunPort $stunSrv.Port
+                    foreach ($probe in $snap2.Results) {
+                        if (-not $probe.Ok) { throw "Повторная проверка $($probe.Category)/$($probe.Transport) — $($probe.ErrorKind) за $($probe.LatencyMs) мс. $($probe.Note)" }
+                    }
                     $snap2.Summary.PassedCount | Should Be 5
                     $ctx.DiagnosticsHistory.Count | Should Be 2
                 } finally {

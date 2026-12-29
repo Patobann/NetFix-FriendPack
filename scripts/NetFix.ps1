@@ -17,7 +17,7 @@ try {
     [Console]::InputEncoding = $utf8Console
 } catch {}
 
-$script:AppVersion='2.2.0'
+$script:AppVersion='2.2.1'
 $script:Base = Split-Path -Parent $PSScriptRoot
 $script:Self = $PSCommandPath
 $script:Root = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'NetFix FriendPack 2'
@@ -164,7 +164,7 @@ function Check-Web {
         }
     }
     Say 'Проверены только прямые ответы без прокси. Ошибка может означать защиту сайта от автоматических запросов. VPN способен изменить маршрут.' INFO $ctx
-    Say 'Проверьте отдельно в Chrome и Firefox страницу и перемотку видео, запуск трека Spotify, затем звонок в Discord.' INFO $ctx
+    Say 'Проверьте сайт или приложение, где возникла проблема. Если страница открывается, проверьте и нужное действие, например воспроизведение видео.' INFO $ctx
     return $failCount
 }
 

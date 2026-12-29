@@ -348,6 +348,7 @@ Describe 'R1 + R4: Кодировка, профили, списки, жизне�
             $res.ProfilesCount | Should Be 27
             $res.DiscordCount | Should Be 13
             $res.ProxyText | Should Match '127\.0\.0\.1:12334'
+            $res.ProxyText | Should Not Match 'ProxyEnable='
             $res.StatusText | Should Match 'Служба работает'
             $res.PrivText | Should Match '[\u0400-\u04FF]'
             $res.HasSnapA | Should Be $true
@@ -376,6 +377,8 @@ Describe 'R1 + R4: Кодировка, профили, списки, жизне�
                 $manifest = [IO.File]::ReadAllText($manifestPath, [Text.UTF8Encoding]::new($false)) | ConvertFrom-Json
                 $manifest.format | Should Be 'NetFix-Release-1'
                 $manifest.asset | Should Not BeNullOrEmpty
+                $readme = [IO.File]::ReadAllText((Join-Path $repoRoot 'README.md'))
+                $readme.Contains("/releases/download/$($manifest.tag)/$($manifest.asset)") | Should Be $true
                 $manifest.sha256 | Should Match '^[0-9a-f]{64}$'
                 $manifest.sums_sha256 | Should Match '^[0-9a-f]{64}$'
                 $manifest.sums_sha256 | Should Be (Get-FileSha256 (Join-Path $repoRoot 'SHA256SUMS.txt'))

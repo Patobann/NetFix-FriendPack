@@ -190,11 +190,17 @@ jobs:
           url="$GITHUB_SERVER_URL/$repo"
           digest=$(sha256sum "$PACKAGE.zip" | cut -d' ' -f1)
           {
-            printf '**[Скачать %s.zip](%s/releases/download/%s/%s.zip)** для Windows 10 и 11 x64.\n\n' "$PACKAGE" "$url" "$tag" "$PACKAGE"
-            printf 'Распакуйте ZIP целиком в отдельную папку и откройте `START.bat`. Перед установкой прочитайте [памятку](%s/blob/%s/PILOT-RU.md) и [описание изменений](%s/blob/%s/README.md).\n\n' "$url" "$GITHUB_SHA" "$url" "$GITHUB_SHA"
-            printf '### Проверка перед запуском\n\n[Подпись GitHub Actions](%s) охватывает готовый ZIP и три файла с контрольными суммами. Проверить ZIP через GitHub CLI можно в PowerShell.\n\n' "$ATTESTATION_URL"
+            printf '## [Скачать %s.zip](%s/releases/download/%s/%s.zip)\n\n' "$PACKAGE" "$url" "$tag" "$PACKAGE"
+            printf 'Windows 10 и 11 x64. Скачайте только ZIP по ссылке выше.\n\n'
+            printf '1. Распакуйте архив целиком и запустите `START.bat`.\n'
+            printf '2. Нажмите **Установить / Обновить службу**. Если окно откроется заново после запроса Windows, нажмите кнопку ещё раз.\n'
+            printf '3. Проверьте нужный сайт или приложение. Нажмите **Да**, чтобы сохранить настройки, или **Нет**, чтобы отменить установку.\n\n'
+            printf 'Если NetFix уже установлен, запустите `UPDATE.bat` из его папки. Перед подтверждением обновления проверьте, какой профиль предлагает программа.\n\n'
+            printf '[Помощь с подключением и настройками](%s/blob/%s/PILOT-RU.md)\n\n' "$url" "$GITHUB_SHA"
+            printf '<details>\n<summary>Проверка подлинности архива</summary>\n\n'
+            printf '[Запись о сборке на GitHub](%s) · SHA-256 — `%s`\n\n' "$ATTESTATION_URL" "$digest"
             printf '```powershell\ngh attestation verify .\\%s.zip --repo %s --signer-workflow %s --source-ref %s --source-digest %s --deny-self-hosted-runners\n```\n\n' "$PACKAGE" "$repo" "$workflow" "$GITHUB_REF" "$GITHUB_SHA"
-            printf 'SHA-256 архива — `%s`. Архивы `Source code` содержат исходники и имеют другие хеши.\n' "$digest"
+            printf '</details>\n'
           } > "$RUNNER_TEMP/notes.md"
 
           test "$(gh api "repos/$repo/commits/$tag" --jq .sha)" = "$GITHUB_SHA"

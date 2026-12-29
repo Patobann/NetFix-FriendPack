@@ -1182,6 +1182,8 @@ function Start-MockDnsUdpServer {
             $remote = [Net.IPEndPoint]::new([Net.IPAddress]::Any, 0)
             $pkt = $null
             try {
+                # Не прерываем ожидание исключением при простое между проверками.
+                if (-not $udp.Client.Poll(50000, [Net.Sockets.SelectMode]::SelectRead)) { continue }
                 $pkt = $udp.Receive([ref]$remote)
             } catch [Net.Sockets.SocketException] {
                 if ($_.Exception.SocketErrorCode -eq [Net.Sockets.SocketError]::TimedOut) { continue }
@@ -1276,6 +1278,8 @@ function Start-MockStunServer {
             $remote = [Net.IPEndPoint]::new([Net.IPAddress]::Any, 0)
             $pkt = $null
             try {
+                # Не прерываем ожидание исключением при простое между проверками.
+                if (-not $udp.Client.Poll(50000, [Net.Sockets.SelectMode]::SelectRead)) { continue }
                 $pkt = $udp.Receive([ref]$remote)
             } catch [Net.Sockets.SocketException] {
                 if ($_.Exception.SocketErrorCode -eq [Net.Sockets.SocketError]::TimedOut) { continue }

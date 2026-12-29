@@ -3,7 +3,7 @@ Set-StrictMode -Version Latest
 
 $script:Utf8 = [Text.UTF8Encoding]::new($false)
 $script:Utf8Bom = [Text.UTF8Encoding]::new($true)
-$script:NetFixDefaultAppVersion = '2.2.0'
+$script:NetFixDefaultAppVersion = '2.2.1'
 $script:NetFixDefaultResolvers = @(
     'https://dns.google/dns-query',
     'https://cloudflare-dns.com/dns-query',
@@ -825,7 +825,7 @@ function Merge-NetFixLegacyExclusionList {
         Assert-PlainPath $old
         Assert-PlainPath $public
         $original = [IO.File]::ReadAllBytes($old)
-        if ((Get-NetFixBytesHash $original) -cne $Hashes[$rel]) { throw 'Списки пилота изменились. Повторите проверку.' }
+        if ((Get-NetFixBytesHash $original) -cne $Hashes[$rel]) { throw 'Списки исключений изменились. Повторите проверку.' }
         Test-NetFixFileHash $public $script:NetFixDefaultFiles[$rel]
         $text = $utf8.GetString($Lists[$name])
         $known = @{}
@@ -2012,7 +2012,7 @@ function Assert-NetFixModeChange {
     param($Context,[string]$Target)
     if ($Context.IsSandbox) { return }
     if (Get-Process -Name 'PioneerGame','PioneerGame-d' -ErrorAction SilentlyContinue) {
-        throw 'ARC Raiders запущена. Изменения службы отложены до выхода из игры.'
+        throw 'Сейчас запущена ARC Raiders. Закройте игру и повторите действие.'
     }
     if ($Target -eq 'Discord-LAN') {
         if (-not (Test-NetFixDiscordLanAvailable)) {
@@ -2269,7 +2269,7 @@ function Install-NetFix {
     Assert-NetFixModeChange $ctx $which
     if ($which -in @('VPN-Safe','Discord-LAN')) { $AutoHostlist = $false }
     Say "Выбран профиль $which. Автообучение включено: $AutoHostlist." INFO $ctx
-    Say 'Будет запущена пробная служба NetFix без автозапуска до подтверждения. Поддержка Chrome, Firefox и приложений Windows через WinDivert проверяется отдельно.' INFO $ctx
+    Say 'Сначала NetFix запустится для проверки. Автозапуск включится только с вашего согласия.' INFO $ctx
     Say 'DNS и политики браузеров, питание, порты и настройки адаптера не меняются.' INFO $ctx
     if ($old) { Say 'Обнаружена прежняя служба zapret. На время пробы она будет остановлена, а её автозапуск сохранён до принятия. UNDO вернёт исходный режим и состояние. Файлы не удаляются.' WARN $ctx }
     if ($old -and -not $confirmAll -and -not (Ask 'Остановить прежнюю службу на время работы новой и сохранить её для отката?' $ctx)) {
@@ -2356,14 +2356,14 @@ function Install-NetFix {
         Restore-NetFix -Context $ctx
         throw 'Установка не выполнена. Исходное состояние служб восстановлено.'
     }
-    Say "Служба запущена и проверена. Профиль $which." OK $ctx
-    Say 'Проверьте сайты в браузерах, воспроизведение и голос. Для диагностики есть CHECK.bat. Выбор профиля и DNS браузеров доступен в OPTIONS.bat.' INFO $ctx
+    Say "NetFix запущен. Выбран профиль $which." OK $ctx
+    Say 'Для проверки подключения запустите CHECK.bat. Настройки доступны в OPTIONS.bat.' INFO $ctx
     Say "Копия UNDO.bat находится в $($ctx.InstallDir)" INFO $ctx
-    Say 'Служба запустилась, но практическая работа ещё не подтверждена. Откройте Steam Workshop (конкретный предмет), используйте целевое приложение и один ранее работавший контрольный ресурс.' INFO $ctx
+    Say 'Повторите действие, которое раньше не удавалось. Например, запустите видео или начните звонок.' INFO $ctx
     $confirmed = $confirmAll
     if (-not $confirmed) {
         try {
-            $confirmed = Ask 'Проверьте Steam, ARC и подключение VPN. Всё работает? Да — оставить установку. Нет — вернуть прежнюю настройку.' $ctx
+            $confirmed = Ask 'Откройте нужный сайт или приложение. Убедитесь, что другие сайты открываются как раньше. Всё работает? «Да» сохранит настройки и включит запуск вместе с Windows. «Нет» отменит установку.' $ctx
         } catch {
             Restore-NetFix -Context $ctx
             throw
@@ -2386,7 +2386,7 @@ function Install-NetFix {
         Restore-NetFix -Context $ctx
         throw 'Не удалось сохранить подтверждённую установку. Исходная конфигурация восстановлена.'
     }
-    Say 'Проверка пользователем подтверждена; конфигурация сохранена.' OK $ctx
+    Say 'Настройки сохранены. NetFix будет запускаться вместе с Windows.' OK $ctx
 }
 
 function Switch-Profile {
@@ -2446,7 +2446,7 @@ function Switch-Profile {
         if (-not $RefreshLaunch) { Set-ActiveProfile -Name $Name -AutoHostlist $ahl -Context $ctx }
         Set-OwnImage -Context $ctx
         Start-OwnSafely -FinalMode 'demand' -Context $ctx
-        if (-not $RefreshLaunch) { Say 'Служба запустилась, но это ещё не успех. Откройте тот же проблемный адрес и контрольный ресурс в том же браузере или клиенте.' INFO $ctx }
+        if (-not $RefreshLaunch) { Say 'Проверьте нужный сайт или приложение с новым профилем. Убедитесь, что другие сайты открываются как раньше.' INFO $ctx }
         $accepted = $true
         if ($null -ne $ConfirmDecision) {
             $accepted = [bool]$ConfirmDecision
@@ -2469,7 +2469,7 @@ function Switch-Profile {
             $ctx.State.Phase = 'Active'
             Save-State -Context $ctx
             if ($RefreshLaunch) { Say 'Команда запуска и active.args синхронизированы. Служба проверена.' OK $ctx }
-            else { Say "Активирован $Name. Проверьте воспроизведение. Чтобы вернуться, выберите $previous." OK $ctx }
+            else { Say "Выбран профиль $Name. Чтобы вернуть прежние настройки подключения, выберите $previous." OK $ctx }
             return
         }
     } catch {
@@ -2521,7 +2521,7 @@ function Set-AutoHostlist {
     }
     Verify-Own -Context $ctx
     if ($Enabled) { Assert-NetFixModeChange $ctx $ctx.State.Profile }
-    elseif (-not $ctx.IsSandbox -and (Get-Process -Name 'PioneerGame','PioneerGame-d' -ErrorAction SilentlyContinue)) { throw 'Закройте ARC перед перезапуском службы.' }
+    elseif (-not $ctx.IsSandbox -and (Get-Process -Name 'PioneerGame','PioneerGame-d' -ErrorAction SilentlyContinue)) { throw 'Сейчас запущена ARC Raiders. Закройте игру и повторите действие.' }
     $prev = Get-StateAutoHostlist $ctx.State
     if ($Enabled -eq $prev) { Say ('Autohostlist уже ' + $(if ($Enabled) { 'включён.' } else { 'выключен.' })) INFO $ctx; return }
     $prof = $ctx.State.Profile
@@ -3701,7 +3701,7 @@ function Apply-NetFixUpdate {
     $legacy = Get-NetFixLegacyDirectPair $ctx $oldRunDir
     if ($legacy) {
         $originalLists = Get-NetFixSettingsFileMap $oldRunDir
-        if (-not $ctx.IsSandbox -and -not (Ask 'Найден пилот 2.1.6 с дополнительными исключениями. Перенести их в личные списки доменов и IP? Отказ отменит обновление до остановки службы.' $ctx)) {
+        if (-not $ctx.IsSandbox -and -not (Ask 'В версии 2.1.6 найдены дополнительные исключения. Перенести эти адреса в ваши списки? При отказе обновление отменится, а служба продолжит работать.' $ctx)) {
             $ctx.UpdateCancelled = $true
             Say 'Перенос отменён. Установка сохранена.' INFO $ctx
             return
@@ -3712,8 +3712,8 @@ function Apply-NetFixUpdate {
         $originalLists = Get-NetFixSettingsFileMap $oldRunDir
     } elseif (-not $ctx.IsSandbox) {
         $targetProfile = if (Test-NetFixDiscordLanAvailable) { 'Discord-LAN' } else { 'VPN-Safe' }
-        $reason = if ($targetProfile -eq 'VPN-Safe') { 'Подходящий Ethernet для Discord-LAN не обнаружен. ' } else { '' }
-        if (-not (Ask ($reason + "Проверить обновление в режиме $($targetProfile)? Служба кратко перезапустится. Прежний профиль и файлы списков останутся на диске. Нет — отменить обновление.") $ctx)) {
+        $reason = if ($targetProfile -eq 'VPN-Safe') { 'Для текущего подключения выбран профиль для сайтов. ' } else { '' }
+        if (-not (Ask ($reason + "Попробовать обновление с профилем $($targetProfile)? NetFix перезапустит службу и сохранит прежний профиль и списки. Нажмите «Нет», чтобы отменить обновление.") $ctx)) {
             Say 'Обновление отменено до изменения службы.' INFO $ctx
             $ctx | Add-Member -NotePropertyName UpdateCancelled -NotePropertyValue $true -Force
             return
@@ -3790,7 +3790,7 @@ function Apply-NetFixUpdate {
             Start-OwnSafely -FinalMode $mode -Context $ctx
         } else {
             Start-OwnSafely -FinalMode 'demand' -Context $ctx
-            if (-not (Ask 'Проверьте ARC, Steam, Discord и VPN. Оставить новый профиль? Нет — вернуть прежний движок.' $ctx)) { throw 'Пользователь не подтвердил пробный запуск.' }
+            if (-not (Ask 'Проверьте, как открываются нужные сайты и работают приложения. Оставить изменения? Нажмите «Нет», чтобы вернуться к предыдущей версии и настройкам.' $ctx)) { throw 'Пользователь не подтвердил пробный запуск.' }
             Verify-Own -ExpectedMode 'demand' -Context $ctx
             if ($mode -eq 'auto') { Set-SvcMode -Name $ctx.ServiceName -Mode 'auto' -Context $ctx }
             Verify-Own -ExpectedMode $mode -Context $ctx
@@ -4331,7 +4331,7 @@ function Get-TrialTimings {
 }
 
 function Select-TrialGoal {
-    Write-Host 'Цель: 1 Steam Workshop, 2 Discord, 3 Spotify, 4 YouTube. Enter: без HTTP-замеров, проверка человеком.'
+    Write-Host 'Выберите сайт для сравнения или нажмите Enter, чтобы проверить связь самостоятельно. 1 — Steam Workshop, 2 — Discord, 3 — Spotify, 4 — YouTube.'
     $x = Read-Host 'Номер'
     switch ($x) {
         '1' { return Get-WorkshopUri (Read-Host 'ID публичного предмета либо Enter') }
@@ -4371,7 +4371,7 @@ function Confirm-ProfileTrial {
         $post = Get-TrialTimings -Goal $ctx.TrialGoal -Context $ctx
         Say ('После — ' + (Format-TrialTiming $post)) INFO $ctx
         if (($Before.Control -ge 0 -and $post.Control -lt 0) -or ($Before.Target -ge 0 -and $post.Target -lt 0)) {
-            Say 'Ранее отвечавший контроль или целевой URL перестал отвечать. Отмена.' WARN $ctx
+            Say 'Один из сайтов перестал отвечать. Возвращаем прежний профиль.' WARN $ctx
             return $false
         }
         if ((Compare-NetFixTiming $Before.Control $post.Control) -eq 'slower' -or (Compare-NetFixTiming $Before.Target $post.Target) -eq 'slower') {
@@ -4379,6 +4379,6 @@ function Confirm-ProfileTrial {
             return $false
         }
     }
-    Say 'Steam: та же публичная карточка и изображения. Discord: загрузка чата и реальный звонок. Spotify: старт и продолжение трека. YouTube: старт видео и перемотка. Проверяйте свою цель там же, где возникла проблема.' INFO $ctx
-    return (Ask 'Проблемная операция реально заработала лучше, прежний рабочий ресурс не пострадал и профиль нужно оставить?' $ctx)
+    Say 'Проверьте связь в том же приложении или браузере, где возникла проблема. Убедитесь, что остальные сайты открываются как раньше.' INFO $ctx
+    return (Ask 'Оставить новый профиль? Если стало хуже, нажмите «Нет», чтобы вернуть прежний.' $ctx)
 }
