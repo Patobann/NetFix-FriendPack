@@ -1051,6 +1051,12 @@ function Start-MockTrapProxy {
     return $proxy
 }
 
+# Вымышленный релиз всегда новее тестируемого пакета, в том числе в день смены версии.
+function Get-TestUpgradeVersion {
+    param([Parameter(Mandatory=$true)][version]$Installed)
+    return [version]::new($Installed.Major, $Installed.Minor, ($Installed.Build + 1)).ToString()
+}
+
 function Start-MockGitHubServerSuite {
     param(
         [string]$Repo = 'Patobann/NetFix-FriendPack',

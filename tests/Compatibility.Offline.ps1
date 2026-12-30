@@ -4,7 +4,7 @@ $src=Join-Path $root 'scripts\NetFix.Core.ps1'
 $t=$null;$e=$null
 $ast=[System.Management.Automation.Language.Parser]::ParseFile($src,[ref]$t,[ref]$e)
 if($e.Count){throw 'AST failed'}
-$names=@('Get-AvailableProfiles','Resolve-NetFixContext','Get-DefaultProfile','Get-ProfileText','Get-ProfileArgs','Test-NetFixFileHash','Get-FileSha256','Assert-PlainPath','Assert-NetFixSafeProfile','Assert-NetFixModeChange','Assert-NetFixRestartAllowed','Get-NetFixConnectionMode','Restore-NetFix','Remove-Own','Apply-NetFixUpdate','Get-NetFixUpdateProfile','Remove-InactiveRuns','Get-StateAutoHostlist','Get-NetFixDiscordProfileHash','Test-NetFixDiscordLanAvailable','Get-NetFixLegacyDirectPair','Get-NetFixBytesHash')
+$names=@('Get-AvailableProfiles','Resolve-NetFixContext','Get-DefaultProfile','Get-NetFixProfileRecommendation','Get-NetFixPrimaryInterface','Get-ProfileText','Get-ProfileArgs','Test-NetFixFileHash','Get-FileSha256','Assert-PlainPath','Assert-NetFixSafeProfile','Assert-NetFixModeChange','Assert-NetFixRestartAllowed','Get-NetFixConnectionMode','Restore-NetFix','Remove-Own','Apply-NetFixUpdate','Get-NetFixUpdateProfile','Remove-InactiveRuns','Get-StateAutoHostlist','Get-NetFixWebListsEnabled','Get-NetFixDiscordProfileHash','Test-NetFixDiscordLanAvailable','Get-NetFixLegacyDirectPair','Get-NetFixBytesHash')
 $defs=$ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in $names},$false)
 if ($defs.Count -ne $names.Count){throw 'Missing functions'}
 foreach($fn in $defs){Set-Item -Path ("Function:\local:"+$fn.Name) -Value $fn.Body.GetScriptBlock()}

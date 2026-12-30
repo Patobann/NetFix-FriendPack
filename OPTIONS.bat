@@ -1,6 +1,6 @@
 @echo off
 setlocal DisableDelayedExpansion
-title NetFix FriendPack 2.2.2 - Options
+title NetFix FriendPack 2.3.0 - Options
 set "BASE=%~dp0"
 if exist "%SystemRoot%" (cd /d "%SystemRoot%")
 set "ps=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"

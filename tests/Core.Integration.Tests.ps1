@@ -379,6 +379,7 @@ Describe 'R1 + R4: Кодировка, профили, списки, жизне�
                 $manifest.asset | Should Not BeNullOrEmpty
                 $readme = [IO.File]::ReadAllText((Join-Path $repoRoot 'README.md'))
                 $readme.Contains("/releases/download/$($manifest.tag)/$($manifest.asset)") | Should Be $true
+                $readme.Contains("/releases/download/$($manifest.tag)/NetFix-Setup.exe") | Should Be $true
                 $manifest.sha256 | Should Match '^[0-9a-f]{64}$'
                 $manifest.sums_sha256 | Should Match '^[0-9a-f]{64}$'
                 $manifest.sums_sha256 | Should Be (Get-FileSha256 (Join-Path $repoRoot 'SHA256SUMS.txt'))

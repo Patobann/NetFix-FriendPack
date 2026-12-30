@@ -3,7 +3,7 @@ Set-StrictMode -Version Latest
 
 $script:Utf8 = [Text.UTF8Encoding]::new($false)
 $script:Utf8Bom = [Text.UTF8Encoding]::new($true)
-$script:NetFixDefaultAppVersion = '2.2.2'
+$script:NetFixDefaultAppVersion = '2.3.0'
 $script:NetFixDefaultResolvers = @(
     'https://dns.google/dns-query',
     'https://cloudflare-dns.com/dns-query',
@@ -996,6 +996,7 @@ function Read-State {
         $s.Id -isnot [string] -or $s.Id -cnotmatch '^[a-f0-9]{32}\z' -or
         $s.LegacyTouched -isnot [bool] -or $s.Profile -isnot [string] -or
         ($s.PSObject.Properties['AutoHostlist'] -and $s.AutoHostlist -isnot [bool]) -or
+        ($s.PSObject.Properties['WebLists'] -and $s.WebLists -isnot [bool]) -or
         ($s.PSObject.Properties['AppVersion'] -and ($s.AppVersion -isnot [string] -or $s.AppVersion -notmatch '^\d{1,4}\.\d{1,4}\.\d{1,4}\z'))) {
         throw 'Неизвестный формат state.json. Сохраните папку и state.json.prev. Действия остановлены.'
     }
@@ -1037,7 +1038,9 @@ function Read-State {
     if ($s.Profile -notin $ctx.Profiles -or ($s.Phase -eq 'Switching' -and $s.Pending -notin $ctx.Profiles)) {
         throw 'Неизвестный формат state.json. Сохраните папку и state.json.prev. Действия остановлены.'
     }
-    if ([IO.Directory]::Exists($runDir)) {
+    # У обычного пользователя нет права дописывать журнал службы в Program Files.
+    # Сообщения проверки остаются в консоли или на вкладке «Журнал».
+    if ([IO.Directory]::Exists($runDir) -and ($ctx.IsSandbox -or (Test-NetFixIsElevated))) {
         $logPath = Join-Path $runDir 'netfix.log'
         Assert-PlainPath $logPath
         $ctx.LogFile = $logPath
@@ -1155,6 +1158,11 @@ function Get-StateAutoHostlist {
     return ($null -ne $StateObj -and ($StateObj.PSObject.Properties.Name -contains 'AutoHostlist') -and [bool]$StateObj.AutoHostlist)
 }
 
+function Get-NetFixWebListsEnabled {
+    param($StateObj)
+    return ($null -ne $StateObj -and $StateObj.PSObject.Properties['WebLists'] -and $StateObj.WebLists -is [bool] -and $StateObj.WebLists)
+}
+
 function Get-AutoHostlistPath {
     param([psobject]$Context = $null)
     $ctx = Resolve-NetFixContext $Context
@@ -1244,7 +1252,8 @@ function Get-ProfileArgs {
         [bool]$AutoHostlist = $false,
         [switch]$ForDryRun,
         [switch]$WithDebugLog,
-        [psobject]$Context = $null
+        [psobject]$Context = $null,
+        [Nullable[bool]]$WebLists = $null
     )
     $ctx = Resolve-NetFixContext $Context
     if ($Name -in @('VPN-Safe','Discord-LAN') -and $AutoHostlist) {
@@ -1270,6 +1279,17 @@ function Get-ProfileArgs {
     $argsText = $sb.ToString()
     if ($Name -in @('VPN-Safe','Discord-LAN')) {
         Assert-NetFixSafeProfile $dirForArgs $argsText $Name $ctx
+        if ($null -eq $WebLists) { $WebLists = Get-NetFixWebListsEnabled $ctx.State }
+        if ($WebLists) {
+            # Только два фиксированных пути в уже проверенном правиле HTTPS.
+            # Содержимое списка не попадает в команду. Исключения и область UDP не меняются.
+            $anchor = '--hostlist="../lists/managed-web.txt"'
+            if ($argsText.IndexOf($anchor, [StringComparison]::Ordinal) -lt 0 -or
+                $argsText.IndexOf($anchor, [StringComparison]::Ordinal) -ne $argsText.LastIndexOf($anchor, [StringComparison]::Ordinal)) {
+                throw 'В этом профиле нет однозначного правила для личных списков.'
+            }
+            $argsText = $argsText.Replace($anchor, ($anchor + ' --hostlist="../lists/list-general-user.txt" --hostlist="../lists/list-custom-user.txt"'))
+        }
     }
     $chdirOpt = '--chdir="' + $runFwd + '"'
     if ($argsText -eq '--chdir') {
@@ -1918,12 +1938,22 @@ function Test-Profile {
     param(
         [Parameter(Mandatory = $true)][string]$Name,
         $AutoHostlist = $null,
-        [psobject]$Context = $null
+        [psobject]$Context = $null,
+        [Nullable[bool]]$WebLists = $null
     )
     $ctx = Resolve-NetFixContext $Context
     Test-Engine -Context $ctx
     $ahl = if ($null -ne $AutoHostlist) { [bool]$AutoHostlist } elseif ($ctx.State) { Get-StateAutoHostlist $ctx.State } else { $false }
-    $probeContent = '--dry-run --wf-dup-check=0 ' + (Get-ProfileArgs -Name $Name -AutoHostlist $ahl -ForDryRun -Context $ctx)
+    if ($null -eq $WebLists) { $WebLists = Get-NetFixWebListsEnabled $ctx.State }
+    if ($WebLists -and $Name -in @('VPN-Safe','Discord-LAN')) {
+        foreach ($list in @('list-general-user.txt','list-custom-user.txt')) {
+            $file = Join-Path $ctx.RunDir "lists\$list"
+            Assert-PlainPath $file
+            if ((Get-Item -LiteralPath $file).Length -gt 2MB) { throw "Список $list больше 2 МиБ." }
+            Assert-NetFixBackupList $list ([IO.File]::ReadAllBytes($file))
+        }
+    }
+    $probeContent = '--dry-run --wf-dup-check=0 ' + (Get-ProfileArgs -Name $Name -AutoHostlist $ahl -ForDryRun -Context $ctx -WebLists $WebLists)
     $probe = Join-Path $ctx.RunDir ('probe-' + [guid]::NewGuid().ToString('N') + '.args')
     try {
         [IO.File]::WriteAllText($probe, $probeContent, $script:Utf8)
@@ -1957,7 +1987,8 @@ function Set-ActiveProfile {
     param(
         [Parameter(Mandatory = $true)][string]$Name,
         $AutoHostlist = $null,
-        [psobject]$Context = $null
+        [psobject]$Context = $null,
+        [Nullable[bool]]$WebLists = $null
     )
     $ctx = Resolve-NetFixContext $Context
     $txt = Get-ProfileText -Name $Name -Context $ctx
@@ -1969,7 +2000,7 @@ function Set-ActiveProfile {
         Test-NetFixFileHash -Path $cfg -Expected $manifest[$key]
     }
     $ahl = if ($null -ne $AutoHostlist) { [bool]$AutoHostlist } elseif ($ctx.State) { Get-StateAutoHostlist $ctx.State } else { $false }
-    $argsContent = Get-ProfileArgs -Name $Name -AutoHostlist $ahl -Context $ctx
+    $argsContent = Get-ProfileArgs -Name $Name -AutoHostlist $ahl -Context $ctx -WebLists $WebLists
     $argsPath = Get-ActiveArgsPath -Context $ctx
     Write-Atomic -Path $argsPath -Content $argsContent
     if ([IO.File]::ReadAllText($argsPath, $script:Utf8) -cne $argsContent) {
@@ -2005,7 +2036,26 @@ function Get-NetFixConnectionMode {
     } catch { return 'UNKNOWN' }
 }
 
+function Get-NetFixPrimaryInterface {
+    param([object[]]$Routes)
+    $best = $null
+    $index = $null
+    foreach ($route in $Routes) {
+        if ($null -eq $route.InterfaceMetric -or $null -eq $route.RouteMetric) { return }
+        $cost = [long]$route.InterfaceMetric + [long]$route.RouteMetric
+        if ($null -eq $best -or $cost -lt $best) {
+            $best = $cost
+            $index = $route.InterfaceIndex
+        } elseif ($cost -eq $best -and $route.InterfaceIndex -ne $index) {
+            $index = $null
+        }
+    }
+    # Не угадываем между равнозначными маршрутами через разные адаптеры.
+    if ($index) { return $index }
+}
+
 function Test-NetFixDiscordLanAvailable {
+    param([switch]$PrimaryRoute)
     # Не привязываемся к индексу интерфейса или языку Windows.
     try {
         $addresses = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction Stop | Where-Object {
@@ -2015,8 +2065,15 @@ function Test-NetFixDiscordLanAvailable {
         $wired = @(Get-NetAdapter -Physical -ErrorAction Stop | Where-Object {
             $_.InterfaceType -eq 6 -and $_.Status -eq 'Up'
         } | Select-Object -ExpandProperty InterfaceIndex)
+        if ($PrimaryRoute) {
+            # Кабель может быть подключён для локальной сети, пока интернет идёт через Wi-Fi.
+            $routes = @(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -PolicyStore ActiveStore -ErrorAction Stop)
+            $primary = Get-NetFixPrimaryInterface $routes
+            if (-not $primary -or $primary -notin $wired) { return $false }
+            $wired = @($primary)
+        }
         foreach ($addr in $addresses) {
-            if ($wired -contains $addr.InterfaceIndex) { return $true }
+            if ($wired -contains $addr.InterfaceIndex -and (-not $PrimaryRoute -or -not $addr.SkipAsSource)) { return $true }
         }
         return $false
     } catch { return $false }
@@ -2047,11 +2104,37 @@ function Assert-NetFixModeChange {
     }
 }
 
+function Get-NetFixProfileRecommendation {
+    param([string[]]$Available, [string]$Mode = '', [switch]$Sandbox)
+    if (-not $Mode) { $Mode = if ($Sandbox) { 'UNKNOWN' } else { Get-NetFixConnectionMode } }
+    $name = 'VPN-Safe'
+    $reason = switch ($Mode) {
+        'PROXY'         { 'Включён прокси. Для сайтов достаточно веб-профиля. Голос Discord проверяйте отдельно.' }
+        'TUN'           { 'Обнаружен сетевой туннель. Выбран веб-профиль без обработки голосовых звонков.' }
+        'TUN+PROXY'     { 'Активны туннель и прокси. Выбран веб-профиль.' }
+        'CONFLICT'      { 'Обнаружено несколько туннелей. Проверьте подключения VPN.' }
+        'NO_KNOWN_TUN'  { 'Основной маршрут через подходящий Ethernet не подтверждён.' }
+        default         { 'Маршрут не определён. Для начала рекомендуем веб-профиль.' }
+    }
+    if ($Mode -in @('NO_KNOWN_TUN','PROXY') -and 'Discord-LAN' -in $Available -and
+        -not $Sandbox -and (Test-NetFixDiscordLanAvailable -PrimaryRoute)) {
+        $name = 'Discord-LAN'
+        $reason = 'Основное подключение по кабелю подходит для сайтов и звонков Discord.'
+        if ($Mode -eq 'PROXY') { $reason += ' Активен прокси. Проверьте голос в звонке.' }
+    }
+    if ($name -notin $Available) {
+        $name = ''
+        $reason = 'В этом комплекте нет подходящего автоматического варианта. Выберите профиль вручную.'
+    }
+    return [pscustomobject]@{ Name=$name; Reason=$reason; Mode=$Mode }
+}
+
 function Get-DefaultProfile {
     param([psobject]$Context = $null)
     $ctx = Resolve-NetFixContext $Context
     $avail = @(Get-AvailableProfiles -Context $ctx -RunDir $ctx.RunDir)
-    if ('VPN-Safe' -in $avail) { return 'VPN-Safe' }
+    $pick = Get-NetFixProfileRecommendation -Available $avail -Sandbox:$ctx.IsSandbox
+    if ($pick.Name) { return $pick.Name }
     if (Test-TcpTimestampsEnabled) {
         if ('Hybrid' -in $avail) { return 'Hybrid' }
     }
@@ -2346,6 +2429,7 @@ function Install-NetFix {
         Say 'Установка отменена.' INFO $ctx
         return
     }
+    Assert-NetFixModeChange $ctx $which
     $oldState = $ctx.State
     $preparedId = [guid]::NewGuid().ToString('N')
     $preparedDir = Join-Path (Join-Path $ctx.EngineRoot 'runs') $preparedId
@@ -2354,8 +2438,8 @@ function Install-NetFix {
         [void](Use-Run -Id $preparedId -Context $ctx)
         Copy-Engine -Context $ctx
         if ($old) { Merge-PreviousLists -Previous $old -Context $ctx }
-        Test-Profile -Name $which -AutoHostlist $AutoHostlist -Context $ctx
-        Set-ActiveProfile -Name $which -AutoHostlist $AutoHostlist -Context $ctx
+        Test-Profile -Name $which -AutoHostlist $AutoHostlist -Context $ctx -WebLists $false
+        Set-ActiveProfile -Name $which -AutoHostlist $AutoHostlist -Context $ctx -WebLists $false
         $ahlPath = Get-AutoHostlistPath -Context $ctx
         if (-not [IO.File]::Exists($ahlPath)) { [IO.File]::WriteAllText($ahlPath, '', $script:Utf8) }
     } catch {
@@ -2467,13 +2551,21 @@ function Switch-Profile {
         [Nullable[bool]]$ConfirmDecision = $null,
         [switch]$SkipTrial,
         [psobject]$Context = $null,
-        [switch]$RefreshLaunch
+        [switch]$RefreshLaunch,
+        [Nullable[bool]]$WebLists = $null
     )
     $ctx = Resolve-NetFixContext $Context
     if (-not $ctx.State -or $ctx.State.Phase -ne 'Active') { throw 'Нет активной установки.' }
     $previous = $ctx.State.Profile
     if ($RefreshLaunch -and $Name -ne $previous) { throw 'Восстановление команды запуска возможно только для текущего профиля.' }
-    if ($Name -eq $previous -and -not $RefreshLaunch) { Say 'Этот профиль уже выбран.' INFO $ctx; return }
+    $editingLists = $null -ne $WebLists
+    if ($editingLists) {
+        if ($Name -ne $previous -or $Name -notin @('VPN-Safe','Discord-LAN') -or $RefreshLaunch -or $Revert) {
+            throw 'Изменить подключение личных списков можно только для текущего веб-профиля.'
+        }
+        if ([bool]$WebLists -eq (Get-NetFixWebListsEnabled $ctx.State)) { return }
+        Assert-ActiveNetFixFiles $ctx $previous (Get-StateAutoHostlist $ctx.State)
+    } elseif ($Name -eq $previous -and -not $RefreshLaunch) { Say 'Этот профиль уже выбран.' INFO $ctx; return }
     Assert-NetFixModeChange $ctx $Name
     $oldAhl = Get-StateAutoHostlist $ctx.State
     $ahl = $oldAhl -and $Name -notin @('VPN-Safe','Discord-LAN')
@@ -2481,7 +2573,7 @@ function Switch-Profile {
     $originalService = Assert-Owned -Context $ctx
     if (-not $originalService -or $originalService.DependentCount) { throw 'Служба не подтверждена или от неё зависят другие службы.' }
     $mode = $originalService.Mode
-    Test-Profile -Name $Name -AutoHostlist $ahl -Context $ctx
+    Test-Profile -Name $Name -AutoHostlist $ahl -Context $ctx -WebLists $WebLists
     $manifest = Get-RunFileManifest -Context $ctx -RunDir $ctx.RunDir
     $prevKey = 'profiles\' + $previous + '.conf'
     if ($manifest.Contains($prevKey)) {
@@ -2497,7 +2589,7 @@ function Switch-Profile {
         }
         Assert-ActiveNetFixFiles $ctx $Name $ahl
     }
-    $useTrial = (-not $Revert -and -not $SkipTrial -and -not $AutoAccept -and $null -eq $ConfirmDecision)
+    $useTrial = (-not $editingLists -and -not $Revert -and -not $SkipTrial -and -not $AutoAccept -and $null -eq $ConfirmDecision)
     $baseline = if ($useTrial) { Start-ProfileTrial -Context $ctx } else { $null }
     $saved = $ctx.State.PSObject.Copy()
     $ctx.State.Pending = $Name
@@ -2513,15 +2605,17 @@ function Switch-Profile {
         Set-SvcMode -Name $ctx.ServiceName -Mode 'demand' -Context $ctx
         Stop-One -Name $ctx.ServiceName -Context $ctx
         $stopped = $true
-        if (-not $RefreshLaunch) { Set-ActiveProfile -Name $Name -AutoHostlist $ahl -Context $ctx }
+        if (-not $RefreshLaunch) { Set-ActiveProfile -Name $Name -AutoHostlist $ahl -Context $ctx -WebLists $WebLists }
         Set-OwnImage -Context $ctx
         Start-OwnSafely -FinalMode 'demand' -Context $ctx
-        if (-not $RefreshLaunch) { Say 'Проверьте нужный сайт или приложение с новым профилем. Убедитесь, что другие сайты открываются как раньше.' INFO $ctx }
+        if (-not $RefreshLaunch -and -not $editingLists) { Say 'Проверьте нужный сайт или приложение с новым профилем. Убедитесь, что другие сайты открываются как раньше.' INFO $ctx }
         $accepted = $true
         if ($null -ne $ConfirmDecision) {
             $accepted = [bool]$ConfirmDecision
         } elseif ($AutoAccept -or $Revert) {
             $accepted = $true
+        } elseif ($editingLists) {
+            $accepted = Ask 'Проверьте нужный сайт. Оставить изменение списков? «Нет» вернёт прежний режим.' $ctx
         } else {
             $accepted = Confirm-ProfileTrial -Before $baseline -Context $ctx
         }
@@ -2532,13 +2626,15 @@ function Switch-Profile {
             if ($mode -eq 'auto') { Set-SvcMode -Name $ctx.ServiceName -Mode 'auto' -Context $ctx }
             Verify-Own -ExpectedMode $mode -Context $ctx
             $ctx.State | Add-Member -NotePropertyName AutoHostlist -NotePropertyValue $ahl -Force
-            if (-not $RefreshLaunch) { $ctx.State | Add-Member -NotePropertyName PreviousProfile -NotePropertyValue $previous -Force }
+            if ($editingLists) { $ctx.State | Add-Member -NotePropertyName WebLists -NotePropertyValue ([bool]$WebLists) -Force }
+            elseif (-not $RefreshLaunch) { $ctx.State | Add-Member -NotePropertyName PreviousProfile -NotePropertyValue $previous -Force }
             $ctx.State.Profile = $Name
             $ctx.State.Pending = ''
             $ctx.State | Add-Member -NotePropertyName PendingAutoHostlist -NotePropertyValue $null -Force
             $ctx.State.Phase = 'Active'
             Save-State -Context $ctx
             if ($RefreshLaunch) { Say 'Команда запуска и active.args синхронизированы. Служба проверена.' OK $ctx }
+            elseif ($editingLists) { Say 'Изменение личных списков применено. Профиль сохранён.' OK $ctx }
             else { Say "Выбран профиль $Name. Чтобы вернуть прежние настройки подключения, выберите $previous." OK $ctx }
             return
         }
@@ -2548,6 +2644,7 @@ function Switch-Profile {
             throw "Переключение отменено до остановки службы. Прежний режим сохранён. $rollbackReason"
         }
         if ($RefreshLaunch) { Say 'Сбой синхронизации запуска. Восстанавливаю работу службы.' WARN $ctx }
+        elseif ($editingLists) { Say 'Не удалось изменить списки. Восстанавливаю прежний режим.' WARN $ctx }
         else { Say 'Смена профиля не удалась. Возвращаю прежний.' WARN $ctx }
     }
     $ctx.State = $trial
@@ -2572,11 +2669,32 @@ function Switch-Profile {
     $ctx.State = $saved
     try { Save-State -Context $ctx } catch { $ctx.State = $trial; throw }
     if ($rejected) {
+        if ($editingLists) { Say 'Восстановлен прежний режим личных списков.' INFO $ctx; return }
         Say "Профиль $Name не принят. Восстановлен $previous." WARN $ctx
         return
     }
     if ($RefreshLaunch) { throw "Сбой синхронизации запуска. Прежний профиль $previous работает. $rollbackReason" }
+    if ($editingLists) { throw "Режим списков восстановлен. $rollbackReason" }
     throw "Профиль не сменился. Восстановлен $previous. $rollbackReason"
+}
+
+function Set-NetFixWebListMode {
+    [CmdletBinding(SupportsShouldProcess=$true)]
+    param([Parameter(Mandatory=$true)][bool]$Enabled, [psobject]$Context = $null)
+    $ctx = Resolve-NetFixContext $Context
+    if (-not $ctx.State -or $ctx.State.Phase -ne 'Active' -or $ctx.State.Profile -notin @('VPN-Safe','Discord-LAN')) {
+        throw 'Для этого действия нужен активный профиль VPN-Safe или Discord-LAN.'
+    }
+    if ($Enabled -eq (Get-NetFixWebListsEnabled $ctx.State)) { return }
+    if (-not $PSCmdlet.ShouldProcess($ctx.State.Profile, 'Изменить подключение личных списков и перезапустить службу')) { return }
+    $question = if ($Enabled) {
+        'Подключить общий и дополнительный списки для HTTPS в VPN-Safe и Discord-LAN? Будут использоваться все записи, включая примеры из комплекта. Исключения сохранятся.'
+    } else {
+        'Отключить общий и дополнительный списки в VPN-Safe и Discord-LAN? Адреса останутся сохранены.'
+    }
+    if (-not (Ask "$question Служба перезапустится для проверки." $ctx)) { return }
+    # Журнал Switching сохраняет прежний режим вплоть до успешного подтверждения.
+    Switch-Profile -Name $ctx.State.Profile -WebLists $Enabled -Context $ctx
 }
 
 function Set-AutoHostlist {
@@ -2687,6 +2805,9 @@ function Assert-ActiveNetFixFiles {
 function Test-NetFixListInUse {
     param([string]$Name, $Context)
     if ($Name -eq 'autohostlist.txt') { return (Get-StateAutoHostlist $Context.State) }
+    if ($Context.State.Profile -in @('VPN-Safe','Discord-LAN') -and $Name -in @('list-general-user.txt','list-custom-user.txt')) {
+        return Get-NetFixWebListsEnabled $Context.State
+    }
     $profileText = Get-ProfileText -Name $Context.State.Profile -Context $Context
     return $profileText -match ('[/\\]' + [regex]::Escape($Name) + '(?=["\s]|$)')
 }
@@ -2845,6 +2966,34 @@ function Add-DomainToUserList {
     return $true
 }
 
+function Add-NetFixGeneralSite {
+    param([Parameter(Mandatory=$true)][string]$Domain, [psobject]$Context = $null)
+    $ctx = Resolve-NetFixContext $Context
+    $dom = Test-NetFixHostName $Domain
+    $used = Test-NetFixListInUse 'list-general-user.txt' $ctx
+    $excluded = ''
+    foreach ($name in @('list-exclude.txt','list-exclude-user.txt','managed-direct.txt')) {
+        if (-not (Test-NetFixListInUse $name $ctx)) { continue }
+        foreach ($line in (Read-UserList -ListFileName $name -Context $ctx)) {
+            $rule = ($line -replace '#.*$', '').Trim().ToLowerInvariant()
+            if ($rule -and ($dom -eq $rule.TrimStart('^') -or
+                (-not $rule.StartsWith('^') -and $dom.EndsWith('.' + $rule, [StringComparison]::OrdinalIgnoreCase)))) {
+                $excluded = $name
+                break
+            }
+        }
+        if ($excluded) { break }
+    }
+    $added = Add-DomainToUserList -ListFileName 'list-general-user.txt' -Domain $dom -RestartServiceIfActive -Context $ctx
+    $message = if ($added) { 'Адрес сохранён в общем списке.' } else { 'Этот адрес уже есть в общем списке.' }
+    if ($excluded) { $message += " Проверьте исключения в $excluded. Они имеют приоритет для этого правила." }
+    if (-not $used) {
+        $message += if ($ctx.State.Profile -in @('VPN-Safe','Discord-LAN')) { ' Для применения подключите личные списки.' }
+                    else { ' Текущий профиль этот список не использует.' }
+    } elseif ($added -and (Assert-Owned -Context $ctx).Status -eq 'Stopped') { $message += ' Изменение вступит в силу после запуска службы.' }
+    return [pscustomobject]@{ Message=$message; Warning=([bool]$excluded -or -not $used); Added=$added }
+}
+
 function Remove-DomainFromAutoHostlist {
     param(
         [Parameter(Mandatory = $true)][string]$Domain,
@@ -2902,7 +3051,12 @@ function Manage-AutoHostlist {
     }
     Write-Host '1. Очистить весь автосписок (начать сбор заблокированных сайтов заново)'
     Write-Host '2. Убрать сайт из автосписка и добавить в исключения'
-    Write-Host '3. Добавить домен в list-general-user.txt (для обычных профилей)'
+    $menu = '3. Добавить домен в общий список'
+    if ($ctx.State.Profile -in @('VPN-Safe','Discord-LAN')) {
+        $mode = if (Get-NetFixWebListsEnabled $ctx.State) { 'Отключить' } else { 'Подключить' }
+        $menu += "`r`n4. $mode личные списки для VPN-Safe и Discord-LAN"
+    }
+    Write-Host $menu
     switch (Read-Host 'Номер или Enter для выхода') {
         '1' {
             if (-not (Ask 'Очистить автосписок autohostlist.txt?' $ctx)) { return }
@@ -2916,24 +3070,10 @@ function Manage-AutoHostlist {
         }
         '3' {
             $dom = Test-NetFixHostName (Read-Host 'Введите домен без пути (например example.org)')
-            foreach ($exName in @('list-exclude.txt', 'list-exclude-user.txt')) {
-                $exPath = Join-Path $ctx.RunDir ('lists\' + $exName)
-                if ([IO.File]::Exists($exPath)) {
-                    Assert-PlainPath $exPath
-                    $hit = @([IO.File]::ReadAllLines($exPath, $script:Utf8) | ForEach-Object {
-                        $rule = ($_ -replace '#.*$', '').Trim().ToLowerInvariant()
-                        if ($rule -and ($dom -eq $rule.TrimStart('^') -or
-                            (-not $rule.StartsWith('^') -and $dom.EndsWith('.' + $rule)))) { $rule }
-                    })
-                    if ($hit.Count) {
-                        Say "Внимание: домен $dom попадает под исключение '$($hit[0])' в $exName (исключения имеют приоритет над списком обхода)." WARN $ctx
-                    }
-                }
-            }
-            $added = Add-DomainToUserList -ListFileName 'list-general-user.txt' -Domain $dom -RestartServiceIfActive -Context $ctx
-            if ($added) { Say "Домен $dom добавлен в list-general-user.txt." OK $ctx }
-            else { Say "Домен $dom уже был в list-general-user.txt." INFO $ctx }
+            $result = Add-NetFixGeneralSite -Domain $dom -Context $ctx
+            Say $result.Message $(if ($result.Warning) { 'WARN' } else { 'INFO' }) $ctx
         }
+        '4' { Set-NetFixWebListMode -Enabled (-not (Get-NetFixWebListsEnabled $ctx.State)) -Context $ctx }
         '' { return }
         default { throw 'Неверный пункт.' }
     }
@@ -3644,6 +3784,8 @@ function Export-NetFixBackup {
         AutoStage=[bool]($ctx.State.PSObject.Properties['AutoStage'] -and $ctx.State.AutoStage)
         Sha256=$sums
     }
+    # Необязательное поле позволяет читать прежние копии. По умолчанию их списки отключены.
+    if (Get-NetFixWebListsEnabled $ctx.State) { $meta['WebLists'] = $true }
     $files['settings.json'] = $script:Utf8.GetBytes(($meta | ConvertTo-Json -Depth 4))
     Add-Type -AssemblyName System.IO.Compression
     $tmp = Join-Path ([IO.Path]::GetDirectoryName($file)) ([guid]::NewGuid().ToString('N') + '.tmp')
@@ -3702,6 +3844,10 @@ function Read-NetFixSettingsBackup {
     catch { throw 'Не удалось прочитать описание настроек в ZIP.' }
     $files.Remove('settings.json')
     $fields = @('Format','Profile','Template','AutoHostlist','AutoStage','Sha256')
+    if ($meta -is [pscustomobject] -and $meta.PSObject.Properties['WebLists']) {
+        if ($meta.WebLists -isnot [bool]) { throw 'Неверный режим личных списков в копии.' }
+        $fields += 'WebLists'
+    }
     if ($meta -isnot [pscustomobject] -or @($meta.PSObject.Properties).Count -ne $fields.Count -or
         @($meta.PSObject.Properties.Name | Where-Object { $_ -cnotin $fields }).Count -or
         $meta.Format -isnot [string] -or $meta.Format -cne 'NetFix-Settings-1' -or
@@ -3719,7 +3865,7 @@ function Read-NetFixSettingsBackup {
         }
         Assert-NetFixBackupList $name $files[$name]
     }
-    return [pscustomobject]@{ Profile=$meta.Profile; Template=$tpl[0]; AutoHostlist=$meta.AutoHostlist; AutoStage=$meta.AutoStage; Lists=$files }
+    return [pscustomobject]@{ Profile=$meta.Profile; Template=$tpl[0]; AutoHostlist=$meta.AutoHostlist; AutoStage=$meta.AutoStage; WebLists=(Get-NetFixWebListsEnabled $meta); Lists=$files }
 }
 
 function Import-NetFixBackup {
@@ -3731,7 +3877,8 @@ function Import-NetFixBackup {
     $data = Read-NetFixSettingsBackup $Path $ctx
     $ahl = if ($data.AutoHostlist) { 'вкл.' } else { 'выкл.' }
     $stage = if ($data.AutoStage) { 'вкл.' } else { 'выкл.' }
-    $message = "Заменить пять списков и вернуть профиль $($data.Profile)? Шаблон Discord — $($data.Template.Label). Автообучение — $ahl Проверка обновлений — $stage Служба перезапустится. Прежний снимок останется на диске. Используйте только свою копию."
+    $sites = if ($data.WebLists) { 'включены' } else { 'отключены' }
+    $message = "Заменить пять списков и вернуть профиль $($data.Profile)? Шаблон Discord — $($data.Template.Label). Автообучение — $ahl Проверка обновлений — $stage Личные списки для VPN-Safe и Discord-LAN будут $sites. Служба перезапустится. Прежний снимок останется на диске. Используйте только свою копию."
     if (-not (Ask $message $ctx)) { return $false }
     Apply-NetFixUpdate -Context $ctx -Settings $data
     return $true
@@ -3779,13 +3926,14 @@ function Assert-NetFixOriginalListSet {
 
 function Get-NetFixUpdateProfile {
     param([string]$CurrentProfile, [string[]]$Available)
-    # Сначала проверяем текущий выбор. Перед запуском проверяем сеть повторно.
+    # Совместимый выбор пользователя важнее рекомендации для новой установки.
     if ($CurrentProfile -in $Available) {
         if ($CurrentProfile -eq 'VPN-Safe') { return $CurrentProfile }
+        if ($CurrentProfile -eq 'Discord-LAN' -and (Test-NetFixDiscordLanAvailable)) { return $CurrentProfile }
         if ($CurrentProfile -ne 'Discord-LAN' -and (Get-NetFixConnectionMode) -eq 'NO_KNOWN_TUN') { return $CurrentProfile }
     }
-    if ('Discord-LAN' -in $Available -and (Test-NetFixDiscordLanAvailable)) { return 'Discord-LAN' }
-    if ('VPN-Safe' -in $Available) { return 'VPN-Safe' }
+    $pick = Get-NetFixProfileRecommendation -Available $Available
+    if ($pick.Name) { return $pick.Name }
     throw 'В обновлении нет подходящего профиля для текущего подключения. Служба не изменена.'
 }
 
@@ -3868,8 +4016,9 @@ function Apply-NetFixUpdate {
                 }
             }
         }
-        Test-Profile -Name $targetProfile -AutoHostlist $targetAhl -Context $ctx
-        Set-ActiveProfile -Name $targetProfile -AutoHostlist $targetAhl -Context $ctx
+        $targetLists = if ($Settings) { Get-NetFixWebListsEnabled $Settings } else { Get-NetFixWebListsEnabled $ctx.State }
+        Test-Profile -Name $targetProfile -AutoHostlist $targetAhl -Context $ctx -WebLists $targetLists
+        Set-ActiveProfile -Name $targetProfile -AutoHostlist $targetAhl -Context $ctx -WebLists $targetLists
         Assert-NetFixModeChange $ctx $targetProfile
     } catch {
         $err = $_.Exception.Message
@@ -3921,7 +4070,10 @@ function Apply-NetFixUpdate {
         $ctx.State.Id = $newId
         $ctx.State | Add-Member -NotePropertyName AutoHostlist -NotePropertyValue $targetAhl -Force
         $ctx.State | Add-Member -NotePropertyName PreviousProfile -NotePropertyValue $oldProfile -Force
-        if ($Settings) { $ctx.State | Add-Member -NotePropertyName AutoStage -NotePropertyValue $Settings.AutoStage -Force }
+        if ($Settings) {
+            $ctx.State | Add-Member -NotePropertyName AutoStage -NotePropertyValue $Settings.AutoStage -Force
+            $ctx.State | Add-Member -NotePropertyName WebLists -NotePropertyValue $targetLists -Force
+        }
         if ($Settings -or $targetProfile -in @('VPN-Safe','Discord-LAN')) {
             $ctx.State | Add-Member -NotePropertyName CompatBackupId -NotePropertyValue $oldId -Force
         }

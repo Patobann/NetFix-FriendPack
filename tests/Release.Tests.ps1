@@ -179,7 +179,8 @@ Describe 'Подлинность обновления NetFix' {
         $sb = New-NetFixTestSandbox -CopyScripts -CopyPayload
         $suite = $null
         try {
-            $suite = Start-MockGitHubServerSuite -Tag 'v2.3.0' -SumsText 'invalid'
+            $tag = 'v' + (Get-TestUpgradeVersion $script:NetFixDefaultAppVersion)
+            $suite = Start-MockGitHubServerSuite -Tag $tag -SumsText 'invalid'
             $ctx = New-TestNetFixContext -Sandbox $sb -EndpointConfig $suite.EndpointConfig
             Install-NetFix -Context $ctx -AutoConfirm -TargetProfile 'VPN-Safe'
             $before = Get-FileSha256 $ctx.StatePath

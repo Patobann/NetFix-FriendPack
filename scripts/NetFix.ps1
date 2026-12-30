@@ -9,7 +9,8 @@ param(
     [string]$SyncBase = '',
     [string]$InstallStamp = '',
     [string]$InstallProfile = '',
-    [string]$ExpectedRunId = ''
+    [string]$ExpectedRunId = '',
+    [switch]$OpenProfiles
 )
 $ErrorActionPreference = 'Stop'
 
@@ -19,7 +20,7 @@ try {
     [Console]::InputEncoding = $utf8Console
 } catch { Write-Verbose 'Кодировка консоли недоступна.' }
 
-$script:AppVersion='2.2.2'
+$script:AppVersion='2.3.0'
 $script:Base = Split-Path -Parent $PSScriptRoot
 $script:Self = $PSCommandPath
 $script:Root = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'NetFix FriendPack 2'
@@ -111,6 +112,7 @@ try {
     }
     $script:GuiModulePath = Join-Path $PSScriptRoot 'NetFix.Gui.ps1'
     if ($Action -eq 'Gui' -and [IO.File]::Exists($script:GuiModulePath)) { . $script:GuiModulePath }
+    if ($OpenProfiles -and $Action -ne 'Gui') { throw 'Параметр OpenProfiles доступен только в графическом режиме.' }
     if ($InstallStamp -or $InstallProfile -or ($GuiPrompt -and $Action -eq 'Install')) {
         if ($Action -ne 'Install' -or -not $GuiPrompt -or $InstallStamp -cnotmatch '^(new|[a-f0-9]{64})\z' -or
             ($InstallProfile -and ($InstallProfile -cnotmatch '^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\z' -or
@@ -339,7 +341,7 @@ function Invoke-NetFixEntry {
             }
             . $script:GuiModulePath
         }
-        [void](Start-NetFixGui -Context $ctx)
+        [void](Start-NetFixGui -Context $ctx -OpenProfiles:$OpenProfiles)
         return 0
     }
     Test-System

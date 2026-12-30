@@ -60,13 +60,13 @@ function Set-GuiBusyState {
         'RefreshStatusButton', 'InstallButton', 'StartServiceButton', 'StopServiceButton', 'RepairButton', 'UndoButton',
         'QuickCheckButton', 'RunBatchDiagButton', 'BackupButton', 'ImportSettingsButton',
         'ListArchivesButton', 'ArchiveSelector', 'RemoveArchiveButton',
-        'TrialSwitchButton', 'QuickSwitchButton', 'AutoHostlistToggleButton', 'ClearAutoHostlistButton',
+        'TrialSwitchButton', 'QuickSwitchButton', 'RecommendProfileButton', 'WebListsButton', 'AutoHostlistToggleButton', 'ClearAutoHostlistButton',
         'MoveToExcludeButton', 'AddToGeneralButton', 'SaveUserListButton', 'ApplyDiscordTemplateButton',
         'CheckDohResolversButton', 'ApplyChromeDohButton', 'ApplyFirefoxDohButton',
         'UndoChromeDohButton', 'UndoFirefoxDohButton', 'UndoAllDohButton',
         'CheckNetFixUpdateButton', 'UpdateNetFixButton', 'DownloadFlowsealButton',
         'DropInNetFixReleaseButton', 'DropInFlowsealReleaseButton', 'BrowseZapretFolderButton',
-        'BrowseZapretZipButton', 'TestAndSwitchZapretButton', 'ElevateButton', 'UserListSelectorCombo', 'UserListEditorTextBox', 'ProfilesListBox', 'ReloadListButton'
+        'BrowseZapretZipButton', 'TestAndSwitchZapretButton', 'ElevateButton', 'UserListSelectorCombo', 'UserListEditorTextBox', 'ProfilesListBox', 'ReloadListButton', 'AddToGeneralDomainTextBox'
     )
     $pendingProfile = [bool]$Ctrl.PendingTrialProfile
     $pendingZapret = [bool]$Ctrl.PendingZapretTrial
@@ -94,6 +94,13 @@ function Set-GuiBusyState {
         $Ctrl.Controls['ArchiveSelector'].IsEnabled = $active
         $Ctrl.Controls['RemoveArchiveButton'].IsEnabled = ($active -and $null -ne $Ctrl.Controls['ArchiveSelector'].SelectedItem)
         $Ctrl.Controls['ImportSettingsButton'].IsEnabled = $running
+        $Ctrl.Controls['RecommendProfileButton'].IsEnabled = [bool]$Ctrl.Controls['RecommendProfileButton'].Tag
+        $Ctrl.Controls['WebListsButton'].IsEnabled = ($running -and $st.Profile -in @('VPN-Safe','Discord-LAN'))
+        # Не просим ввести домен до повышения прав. После UAC откроется та же вкладка.
+        $canAddSite = $Ctrl.Context.IsSandbox -or $st.IsElevated
+        $Ctrl.Controls['AddToGeneralDomainTextBox'].IsEnabled = ($active -and $canAddSite)
+        $Ctrl.Controls['AddToGeneralDomainTextBox'].Visibility = if ($active -and -not $canAddSite) { 'Collapsed' } else { 'Visible' }
+        $Ctrl.Controls['AddToGeneralButton'].Content = if ($active -and -not $canAddSite) { 'Добавить сайт…' } else { 'В общий список' }
         $Ctrl.Controls['UndoButton'].IsEnabled = ($st.Phase -notin @('NotInstalled','Restored') -and $st.InstallStatus -ne 'Changing')
         $Ctrl.Controls['RepairButton'].IsEnabled = $st.Phase -notin @('NotInstalled','Restored')
         foreach ($name in @('TrialSwitchButton','QuickSwitchButton','ApplyDiscordTemplateButton','AutoHostlistToggleButton')) {
@@ -195,6 +202,7 @@ function Invoke-GuiRestartElevated {
     $entryScript = Join-Path $script:GuiModuleDir 'NetFix.ps1'
     $argsStr = '-NoLogo -NoProfile -STA -ExecutionPolicy Bypass -File "' + $entryScript + '" -Action Gui'
     if ($ctx.Offline) { $argsStr += ' -Offline' }
+    if ($Ctrl.Controls['MainTabs'].SelectedIndex -eq 2) { $argsStr += ' -OpenProfiles' }
     try {
         [void](Start-Process -FilePath $psExe -ArgumentList $argsStr -Verb RunAs -PassThru)
         $Ctrl.Window.Close()
@@ -677,7 +685,7 @@ function Refresh-GuiUserListEditor {
     $canEdit = $Ctrl.Context.IsSandbox -or $Ctrl.LastStatus.IsElevated
     $ed.IsReadOnly = $isReadOnly -or -not $active -or -not $canEdit
     if ($active -and -not $isReadOnly -and -not $canEdit) {
-        $warnTb.Text = 'Для редактирования нажмите «Повысить права» и подтвердите запрос Windows.'
+        $warnTb.Text = ($warnTb.Text + ' Для редактирования нажмите «Повысить права».').Trim()
     }
     $saveBtn.IsEnabled = (-not $ed.IsReadOnly -and -not $Ctrl.IsBusy -and -not $Ctrl.PendingTrialProfile -and -not $Ctrl.PendingZapretTrial)
 }
@@ -732,6 +740,7 @@ function Refresh-GuiStatus {
     } else {
         'NetFix проверяет сайты напрямую, без прокси.'
     }
+    $mode = 'UNKNOWN'
     if (-not $ctx.IsSandbox) {
         $mode = Get-NetFixConnectionMode
         $routeHint = switch ($mode) {
@@ -854,6 +863,15 @@ function Refresh-GuiStatus {
     if ($null -ne $profListBox) {
         $prevSelName = if ($profListBox.SelectedItem) { [string](Get-GuiProp $profListBox.SelectedItem 'Name' '') } else { '' }
         $availProfiles = @(Get-AvailableProfiles -Context $ctx -RunDir $ctx.RunDir)
+        $suggestion = Get-NetFixProfileRecommendation -Available $availProfiles -Mode $mode -Sandbox:$ctx.IsSandbox
+        $recommendButton = $Ctrl.Controls['RecommendProfileButton']
+        $wasSuggested = ($prevSelName -and $prevSelName -eq $recommendButton.Tag)
+        $recommendButton.Tag = $suggestion.Name
+        $recommendButton.Content = if ($suggestion.Name) { "Выбрать $($suggestion.Name)" } else { 'Нет рекомендации' }
+        $Ctrl.Controls['RecommendationText'].Text = $suggestion.Reason
+        if ($st.InstallStatus -eq 'NotInstalled' -and $suggestion.Name) {
+            $Ctrl.Controls['SimpleAdvice'].Text = "Для первого запуска рекомендуем $($suggestion.Name). Нажмите «Установить / Обновить службу». Другой профиль можно выбрать в разделе «Профили и списки»."
+        }
         $profItems = [Collections.Generic.List[psobject]]::new()
         foreach ($pName in $availProfiles) {
             $usesTs = $false
@@ -880,7 +898,9 @@ function Refresh-GuiStatus {
         $profArr = $profItems.ToArray()
         $Ctrl.Controls['ProfilesTitle'].Text = "Профили ($($profArr.Count))"
         $profListBox.ItemsSource = $profArr
-        $targetSel = if ($prevSelName) { $prevSelName } elseif ($st.Profile) { $st.Profile } else { 'VPN-Safe' }
+        $targetSel = if ($prevSelName -and -not ($wasSuggested -and $st.InstallStatus -eq 'NotInstalled')) { $prevSelName }
+                     elseif ($st.Profile -and $st.InstallStatus -ne 'NotInstalled') { $st.Profile }
+                     else { $suggestion.Name }
         $selIdx = 0
         for ($i = 0; $i -lt $profArr.Count; $i++) {
             if ($targetSel -and $profArr[$i].Name -eq $targetSel) { $selIdx = $i; break }
@@ -891,6 +911,19 @@ function Refresh-GuiStatus {
         }
     }
 
+    $webProfile = $st.Profile -in @('VPN-Safe','Discord-LAN') -and $st.Phase -eq 'Active'
+    $webOn = Get-NetFixWebListsEnabled $ctx.State
+    $listsButton = $Ctrl.Controls['WebListsButton']
+    $listsButton.Visibility = if ($webProfile) { 'Visible' } else { 'Collapsed' }
+    $listsButton.Content = if ($webOn) { 'Отключить списки' } else { 'Подключить мои списки' }
+    $Ctrl.Controls['WebListsText'].Text = if ($webProfile -and $webOn) {
+        'Общий и дополнительный списки подключены для HTTPS. Исключения сохраняют приоритет.'
+    } elseif ($webProfile) {
+        'Оба списка сохранены, но пока не используются. Подключение включит все их адреса для HTTPS в VPN-Safe и Discord-LAN.'
+    } elseif ($st.Phase -eq 'Active') {
+        'Действие списков зависит от выбранного профиля. Добавляйте по одному домену без адреса страницы.'
+    } else { 'После установки можно добавлять сайты и редактировать личные списки.' }
+
     # Autohostlist view
     $ahlSt = $Ctrl.Controls['AutoHostlistStatusText']
     $ahlBtn = $Ctrl.Controls['AutoHostlistToggleButton']
@@ -899,7 +932,7 @@ function Refresh-GuiStatus {
         if ($st.Profile -in @('VPN-Safe','Discord-LAN')) { $ahlSt.Text = "$($st.Profile) • автообучение выключено" }
     }
     if ($null -ne $ahlBtn) {
-        $ahlBtn.Content = if ($st.AutoHostlist) { 'Выключить autohostlist' } else { 'Включить autohostlist' }
+        $ahlBtn.Content = if ($st.AutoHostlist) { 'Выключить автообучение' } else { 'Включить автообучение' }
     }
     $ahlLb = $Ctrl.Controls['AutoHostlistListBox']
     if ($null -ne $ahlLb) {
@@ -1669,10 +1702,10 @@ function New-NetFixGuiWindow {
                     <Border Margin="0" Height="{Binding ViewportHeight, RelativeSource={RelativeSource AncestorType=ScrollViewer}}">
                         <Border.Style>
                             <Style TargetType="Border" BasedOn="{StaticResource CardStyle}">
-                                <Setter Property="MinHeight" Value="425"/>
+                                <Setter Property="MinHeight" Value="518"/>
                                 <Style.Triggers>
                                     <DataTrigger Binding="{Binding IsExpanded, ElementName=ProfileDetails}" Value="True">
-                                        <Setter Property="MinHeight" Value="505"/>
+                                        <Setter Property="MinHeight" Value="610"/>
                                     </DataTrigger>
                                 </Style.Triggers>
                             </Style>
@@ -1685,7 +1718,14 @@ function New-NetFixGuiWindow {
                                 <RowDefinition Height="Auto"/>
                                 <RowDefinition Height="Auto"/>
                             </Grid.RowDefinitions>
-                            <TextBlock x:Name="ProfilesTitle" Grid.Row="0" Text="Профили" FontWeight="SemiBold" FontSize="14" Margin="0,0,0,4"/>
+                            <StackPanel Grid.Row="0">
+                                <DockPanel LastChildFill="True" Margin="0,0,0,5">
+                                    <Button x:Name="RecommendProfileButton" DockPanel.Dock="Right" Style="{StaticResource ModernButton}"
+                                            ToolTip="Выделить рекомендованный профиль в списке. Подключение пока не изменится."/>
+                                    <TextBlock x:Name="ProfilesTitle" Text="Профили" FontWeight="SemiBold" FontSize="14" VerticalAlignment="Center"/>
+                                </DockPanel>
+                                <TextBlock x:Name="RecommendationText" TextWrapping="Wrap" Foreground="{DynamicResource QuietBrush}" Margin="0,0,0,6"/>
+                            </StackPanel>
                             <TextBlock x:Name="TcpTimestampsWarningText" Grid.Row="1" Text="" FontSize="11" TextWrapping="Wrap" Margin="0,0,0,6"/>
                             <ListBox x:Name="ProfilesListBox" Grid.Row="2" DisplayMemberPath="DisplayText" Margin="0,0,0,8"/>
 
@@ -1720,20 +1760,18 @@ function New-NetFixGuiWindow {
                         <StackPanel>
                             <Border Style="{StaticResource CardStyle}">
                                 <StackPanel>
-                                    <DockPanel Margin="0,0,0,6">
-                                        <TextBlock x:Name="AutoHostlistStatusText" Text="Автопоиск ТСПУ (autohostlist)" FontWeight="SemiBold" FontSize="14" VerticalAlignment="Center"/>
-                                        <Button x:Name="AutoHostlistToggleButton" Content="Вкл / Выкл autohostlist" Style="{StaticResource ModernButton}" HorizontalAlignment="Right"/>
-                                    </DockPanel>
-                                    <ListBox x:Name="AutoHostlistListBox" Height="95" Margin="0,0,0,8"/>
                                     <WrapPanel>
-                                        <Button x:Name="ClearAutoHostlistButton" Content="Очистить autohostlist" Style="{StaticResource ModernButton}" Margin="0,0,8,4"/>
-                                        <Button x:Name="MoveToExcludeButton" Content="Выбранный → в исключения" Style="{StaticResource ModernButton}" Margin="0,0,8,4"/>
-                                        <TextBox x:Name="AddToGeneralDomainTextBox" Width="170" Padding="5,4" Margin="0,0,6,4"/>
-                                        <Button x:Name="AddToGeneralButton" Content="В общий список" ToolTip="list-general-user.txt используется обычными профилями. VPN-Safe и Discord-LAN его не читают." Style="{StaticResource PrimaryButton}" Margin="0,0,0,4"/>
+                                        <TextBlock Text="Мои сайты" FontWeight="SemiBold" FontSize="14" VerticalAlignment="Center" Margin="0,0,12,6"/>
+                                        <Button x:Name="WebListsButton" Style="{StaticResource ModernButton}" Margin="0,0,0,6"/>
                                     </WrapPanel>
+                                    <TextBlock x:Name="WebListsText" TextWrapping="Wrap" Foreground="{DynamicResource QuietBrush}" Margin="0,0,0,8"/>
+                                    <DockPanel x:Name="AddSiteRow">
+                                        <Button x:Name="AddToGeneralButton" Content="В общий список" DockPanel.Dock="Right" Style="{StaticResource PrimaryButton}" Margin="6,0,0,0"/>
+                                        <TextBox x:Name="AddToGeneralDomainTextBox" Padding="5,4" ToolTip="Например, example.org. Без https:// и пути."/>
+                                    </DockPanel>
+                                    <TextBlock x:Name="AddSiteFeedbackText" TextWrapping="Wrap" Foreground="{DynamicResource QuietBrush}" Margin="0,4,0,0"/>
                                 </StackPanel>
                             </Border>
-
                             <Border Style="{StaticResource CardStyle}">
                                 <StackPanel>
                             <TextBlock Text="Редактор списков доменов и IP" FontWeight="SemiBold" FontSize="14" Margin="0,0,0,6"/>
@@ -1747,6 +1785,20 @@ function New-NetFixGuiWindow {
                                              FontFamily="Consolas" FontSize="12"/>
                                 </StackPanel>
                             </Border>
+                            <Border Style="{StaticResource CardStyle}">
+                                <StackPanel>
+                                    <WrapPanel>
+                                        <TextBlock x:Name="AutoHostlistStatusText" Text="Автообучение" FontWeight="SemiBold" FontSize="14" VerticalAlignment="Center" TextWrapping="Wrap" Margin="0,0,12,6"/>
+                                        <Button x:Name="AutoHostlistToggleButton" Content="Автообучение" Style="{StaticResource ModernButton}" Margin="0,0,0,6"/>
+                                    </WrapPanel>
+                                    <ListBox x:Name="AutoHostlistListBox" Height="95" Margin="0,0,0,8"/>
+                                    <WrapPanel>
+                                        <Button x:Name="ClearAutoHostlistButton" Content="Очистить автосписок" Style="{StaticResource ModernButton}" Margin="0,0,8,4"/>
+                                        <Button x:Name="MoveToExcludeButton" Content="Выбранный → в исключения" Style="{StaticResource ModernButton}" Margin="0,0,8,4"/>
+                                    </WrapPanel>
+                                </StackPanel>
+                            </Border>
+
 
                             <Border Style="{StaticResource CardStyle}">
                                 <StackPanel>
@@ -1955,6 +2007,7 @@ function New-NetFixGuiWindow {
         'SnapshotASelector', 'SnapshotBSelector', 'CompareSnapshotsButton', 'ComparisonSummaryText', 'ComparisonGrid',
         'ExportTxtButton', 'ExportCsvButton', 'ExportJsonButton', 'CopySummaryButton', 'ShareSummaryButton',
         'ProfilesTitle', 'ProfilesListBox', 'TcpTimestampsWarningText', 'ProfileDetailsTextBox',
+        'RecommendationText', 'RecommendProfileButton', 'WebListsButton', 'WebListsText', 'AddSiteRow', 'AddSiteFeedbackText',
         'TrialGoalCombo', 'TrialCustomUriTextBox', 'TrialSwitchButton', 'QuickSwitchButton',
         'ConfirmTrialProfileButton', 'RollbackTrialProfileButton', 'TrialStatusText',
         'AutoHostlistStatusText', 'AutoHostlistToggleButton', 'AutoHostlistListBox',
@@ -2057,8 +2110,8 @@ function New-NetFixGuiWindow {
     $controls['TrialGoalCombo'].SelectedIndex = 0
 
     $controls['UserListSelectorCombo'].ItemsSource = @(
-        [pscustomobject]@{ FileName = 'list-general-user.txt'; Label = 'list-general-user.txt (обычные профили)'; ReadOnly = $false },
-        [pscustomobject]@{ FileName = 'list-custom-user.txt'; Label = 'list-custom-user.txt (Hybrid)'; ReadOnly = $false },
+        [pscustomobject]@{ FileName = 'list-general-user.txt'; Label = 'Общий список сайтов · list-general-user.txt'; ReadOnly = $false },
+        [pscustomobject]@{ FileName = 'list-custom-user.txt'; Label = 'Дополнительный список сайтов · list-custom-user.txt'; ReadOnly = $false },
         [pscustomobject]@{ FileName = 'list-exclude-user.txt'; Label = 'list-exclude-user.txt (свои исключения)'; ReadOnly = $false },
         [pscustomobject]@{ FileName = 'ipset-exclude-user.txt'; Label = 'ipset-exclude-user.txt (свои исключения IP)'; ReadOnly = $false },
         [pscustomobject]@{ FileName = 'list-general.txt'; Label = 'list-general.txt (системный — только чтение)'; ReadOnly = $true },
@@ -2481,6 +2534,21 @@ function New-NetFixGuiWindow {
     $controls['CopySummaryButton'].Add_Click({ $c = ([Windows.Window]::GetWindow($this)).Tag; & ($c.Handlers.exportComparison) 'clipboard' $c })
 
     # Tab 3: Profiles, Trial Switch, Autohostlist, User Lists & Discord UDP
+    $controls['RecommendProfileButton'].Add_Click({
+        $c = ([Windows.Window]::GetWindow($this)).Tag
+        Refresh-GuiStatus $c
+        $list = $c.Controls['ProfilesListBox']
+        foreach ($item in $list.Items) {
+            if ($item.Name -eq $this.Tag) {
+                $list.SelectedItem = $item
+                $list.ScrollIntoView($item)
+                $c.Controls['TrialStatusText'].Text = if ($item.IsActive) { 'Рекомендованный профиль уже активен.' }
+                    elseif ($c.LastStatus.InstallStatus -eq 'NotInstalled') { 'Для установки перейдите на вкладку «Обзор и служба».' }
+                    else { 'Выделен рекомендованный профиль. Для проверки нажмите «Пробное переключение».' }
+                break
+            }
+        }
+    })
     $controls['ProfilesListBox'].Add_Loaded({
         if ($this.SelectedItem) { $this.ScrollIntoView($this.SelectedItem) }
     })
@@ -2619,21 +2687,65 @@ function New-NetFixGuiWindow {
         }
     })
 
+    $controls['AddSiteRow'].Add_SizeChanged({
+        # При крупном масштабе оставляем полную ширину для ввода домена.
+        $button = $this.Children[0]
+        if ($this.ActualWidth -lt 320) {
+            [Windows.Controls.DockPanel]::SetDock($button, 'Bottom')
+            $button.Margin = [Windows.Thickness]::new(0,6,0,0)
+        } else {
+            [Windows.Controls.DockPanel]::SetDock($button, 'Right')
+            $button.Margin = [Windows.Thickness]::new(6,0,0,0)
+        }
+    })
+    $controls['WebListsButton'].Add_Click({
+        $c = ([Windows.Window]::GetWindow($this)).Tag
+        if (-not (Test-GuiElevationOrPrompt -Ctrl $c)) { return }
+        Save-GuiListDraft $c
+        if ($c.ListDrafts.ContainsKey('list-general-user.txt') -or $c.ListDrafts.ContainsKey('list-custom-user.txt')) {
+            $c.Controls['AddSiteFeedbackText'].Text = 'Сначала сохраните черновики личных списков или нажмите «Перечитать».'
+            return
+        }
+        $enabled = -not (Get-NetFixWebListsEnabled $c.Context.State)
+        $c.Controls['AddSiteFeedbackText'].Text = ''
+        Start-GuiBackgroundTask $c 'WebLists' 'Проверка личных списков...' -AllowCancel:$false -Arguments @{ Enabled=$enabled } -WorkScript {
+            param($ctx, $argMap)
+            Set-NetFixWebListMode -Enabled $argMap.Enabled -Context $ctx
+            if ((Get-NetFixWebListsEnabled $ctx.State) -ne $argMap.Enabled) { return 'Изменения отменены. Прежний режим сохранён.' }
+            if ($argMap.Enabled) { return 'Списки подключены. Проверьте нужный сайт.' }
+            return 'Списки отключены. Записи остались на месте.'
+        } -OnComplete {
+            param($ctrl,$message)
+            $ctrl.Controls['AddSiteFeedbackText'].Text = [string]$message
+        }
+    })
+
     $controls['AddToGeneralButton'].Add_Click({
         $c = ([Windows.Window]::GetWindow($this)).Tag
-        $rawDom = [string]$c.Controls['AddToGeneralDomainTextBox'].Text
-        if ([string]::IsNullOrWhiteSpace($rawDom)) { return }
         if (-not (Test-GuiElevationOrPrompt -Ctrl $c)) { return }
-        Start-GuiBackgroundTask -Ctrl $c -TaskName 'AddGeneral' -BusyMessage "Добавление $rawDom в обход..." -AllowCancel:$false -Arguments @{ Domain = $rawDom.Trim() } -WorkScript {
+        $rawDom = [string]$c.Controls['AddToGeneralDomainTextBox'].Text
+        $feedback = $c.Controls['AddSiteFeedbackText']
+        try { $domain = Test-NetFixHostName $rawDom } catch {
+            $feedback.Text = 'Укажите один домен, например example.org, без https:// и пути.'
+            return
+        }
+        Save-GuiListDraft $c
+        if ($c.ListDrafts.ContainsKey('list-general-user.txt')) {
+            $feedback.Text = 'Сначала сохраните черновик общего списка или нажмите «Перечитать».'
+            return
+        }
+        $feedback.Text = ''
+        Start-GuiBackgroundTask $c 'AddGeneral' 'Добавление сайта...' -AllowCancel:$false -Arguments @{ Domain=$domain } -WorkScript {
             param($ctx, $argMap)
-            $d = Test-NetFixHostName $argMap['Domain']
-            $added = Add-DomainToUserList -ListFileName 'list-general-user.txt' -Domain $d -RestartServiceIfActive -Context $ctx
-            if ($added) { return "Домен $d добавлен в list-general-user.txt." }
-            return "Домен $d уже был в списке."
+            Add-NetFixGeneralSite -Domain $argMap.Domain -Context $ctx
         } -OnComplete {
-            param($ctrl, $dom)
+            param($ctrl, $result)
             $ctrl.Controls['AddToGeneralDomainTextBox'].Text = ''
-            Append-GuiLogLine -Ctrl $ctrl -Line "[INFO] $dom"
+            $ctrl.Controls['AddSiteFeedbackText'].Text = $result.Message
+            Append-GuiLogLine $ctrl ("[INFO] " + $result.Message)
+        } -OnError {
+            param($ctrl,$message)
+            $ctrl.Controls['AddSiteFeedbackText'].Text = $message
         }
     })
 
@@ -2933,13 +3045,14 @@ function New-NetFixGuiWindow {
 
 function Start-NetFixGui {
     [CmdletBinding()]
-    param([psobject]$Context = $null)
+    param([psobject]$Context = $null, [switch]$OpenProfiles)
 
     if ([Threading.Thread]::CurrentThread.ApartmentState -ne [Threading.ApartmentState]::STA) {
         $psExe = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
         $entryScript = Join-Path $script:GuiModuleDir 'NetFix.ps1'
         $arguments = '-NoLogo -NoProfile -STA -ExecutionPolicy Bypass -File "' + $entryScript + '" -Action Gui'
         if ($Context -and $Context.Offline) { $arguments += ' -Offline' }
+        if ($OpenProfiles) { $arguments += ' -OpenProfiles' }
         $p = Start-Process -FilePath $psExe -ArgumentList $arguments -PassThru -Wait
         if ($p.ExitCode -ne 0) {
             throw "Графический интерфейс завершился с кодом $($p.ExitCode)."
@@ -2947,17 +3060,23 @@ function Start-NetFixGui {
         return
     }
 
-    $win = New-NetFixGuiWindow -Context $Context
+    # Inno Setup проверяет наличие именованного объекта. Окно в трее тоже держит его открытым.
+    $panel = [Threading.Mutex]::new($false, 'Local\NetFixFriendPack2_Panel')
+    $win = $null
     try {
+        $win = New-NetFixGuiWindow -Context $Context
+        if ($OpenProfiles) { Show-GuiLayout $win.Tag $false; $win.Tag.Controls['MainTabs'].SelectedIndex = 2 }
         # Hide завершает модальный ShowDialog. Жизненным циклом управляет только событие Closed.
         $frame = [Windows.Threading.DispatcherFrame]::new()
         $win.Add_Closed({ $frame.Continue = $false }.GetNewClosure())
         $win.Show()
         if ($frame.Continue) { [Windows.Threading.Dispatcher]::PushFrame($frame) }
     } finally {
-        if ($win.Tag -and $win.Tag.PSObject.Methods['Cleanup']) {
-            $win.Tag.Cleanup()
-        }
+        try {
+            if ($win -and $win.Tag -and $win.Tag.PSObject.Methods['Cleanup']) {
+                $win.Tag.Cleanup()
+            }
+        } finally { $panel.Dispose() }
     }
 }
 

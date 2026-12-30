@@ -1,6 +1,6 @@
 @echo off
 setlocal DisableDelayedExpansion
-title NetFix FriendPack 2.2.2 - Undo
+title NetFix FriendPack 2.3.0 - Undo
 set "BASE=%~dp0"
 if exist "%SystemRoot%" (cd /d "%SystemRoot%")
 set "ps=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"

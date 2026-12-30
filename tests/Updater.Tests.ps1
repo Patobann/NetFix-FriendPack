@@ -10,12 +10,15 @@ if (-not (Get-Command New-NetFixTestSandbox -ErrorAction SilentlyContinue)) {
 . (Join-Path $repoRoot 'scripts\NetFix.Diagnostics.ps1')
 . (Join-Path $repoRoot 'scripts\NetFix.Updater.ps1')
 
+$mockVersion = Get-TestUpgradeVersion $script:NetFixDefaultAppVersion
+$mockTag = 'v' + $mockVersion
+
 function New-MockNetFixPackArchive {
     param(
         [Parameter(Mandatory = $true)][string]$RepoRoot,
         [Parameter(Mandatory = $true)][string]$WorkDir,
-        [string]$TagVersion = '2.3.0',
-        [string]$ScriptVersion = '2.3.0',
+        [string]$TagVersion = $mockVersion,
+        [string]$ScriptVersion = $mockVersion,
         [string]$RepoSlug = 'Patobann/NetFix-FriendPack',
         [scriptblock]$MutateBeforeSums = $null,
         [scriptblock]$MutateAfterSums = $null
@@ -107,7 +110,7 @@ Describe 'R3: Обновление без VPN (codeload + api) и подкиды
     BeforeEach {
         # Только для вымышленного тега локального сервера. Настоящие подписи проверяет Release.Tests.ps1.
         Mock Assert-NetFixReleaseSignature {} -ParameterFilter {
-            $Commit -ceq ('b' * 40) -and $Tag -ceq 'v2.3.0' -and $Repo -ceq 'Patobann/NetFix-FriendPack' -and $Bundle.fixtureHash -ceq $SumsSHA
+            $Commit -ceq ('b' * 40) -and $Tag -ceq $mockTag -and $Repo -ceq 'Patobann/NetFix-FriendPack' -and $Bundle.fixtureHash -ceq $SumsSHA
         }
     }
 
@@ -118,8 +121,8 @@ Describe 'R3: Обновление без VPN (codeload + api) и подкиды
             $suite = $null
             try {
                 [IO.File]::WriteAllText((Join-Path $sb.PackDir 'UPDATE-REPO.txt'), "Patobann/NetFix-FriendPack`r`n", [Text.UTF8Encoding]::new($false))
-                $pack = New-MockNetFixPackArchive -RepoRoot $repoRoot -WorkDir $sb.WorkDir -TagVersion '2.3.0' -ScriptVersion '2.3.0'
-                $suite = Start-MockGitHubServerSuite -Tag 'v2.3.0' -ZipPath $pack.ZipPath -SumsText $pack.SumsText
+                $pack = New-MockNetFixPackArchive -RepoRoot $repoRoot -WorkDir $sb.WorkDir
+                $suite = Start-MockGitHubServerSuite -Tag $mockTag -ZipPath $pack.ZipPath -SumsText $pack.SumsText
 
                 $ctx = New-TestNetFixContext -Sandbox $sb -EndpointConfig $suite.EndpointConfig
                 Install-NetFix -Context $ctx -AutoConfirm -TargetProfile 'ALT2'
@@ -136,14 +139,14 @@ Describe 'R3: Обновление без VPN (codeload + api) и подкиды
                 $res.Ok | Should Be $true
                 Assert-MockCalled Assert-NetFixReleaseSignature -Times 1 -Exactly -Scope It
                 $res.Mode | Should Be 'AppliedInSandbox'
-                $res.Version | Should Be ([version]'2.3.0')
+                $res.Version | Should Be ([version]$mockVersion)
                 $res.RunId | Should Not Be $oldRunId
 
                 $suite.Api.HitCount() | Should BeGreaterThan 1
                 $suite.Codeload.HitCount() | Should Be 1
                 $suite.ReleaseAssetsTrap.HitCount() | Should Be 0
 
-                $ctx.State.AppVersion | Should Be '2.3.0'
+                $ctx.State.AppVersion | Should Be $mockVersion
                 $ctx.State.Phase | Should Be 'Active'
                 $ctx.State.Profile | Should Be 'ALT2'
                 (@(Read-UserList -ListFileName 'list-general-user.txt' -Context $ctx) -contains 'custom-site.org') | Should Be $true
@@ -172,11 +175,11 @@ Describe 'R3: Обновление без VPN (codeload + api) и подкиды
                 $origImage = ($ctx.ServiceRunner.GetService($ctx.ServiceName)).Image
 
                 # 1. Подмена содержимого файла после расчёта SHA256SUMS.txt
-                $tampered = New-MockNetFixPackArchive -RepoRoot $repoRoot -WorkDir $sb.WorkDir -TagVersion '2.3.0' -ScriptVersion '2.3.0' -MutateAfterSums {
+                $tampered = New-MockNetFixPackArchive -RepoRoot $repoRoot -WorkDir $sb.WorkDir -MutateAfterSums {
                     param($dir)
                     [IO.File]::AppendAllText((Join-Path $dir 'README.txt'), "`r`nTAMPERED", [Text.UTF8Encoding]::new($true))
                 }
-                $s1 = Start-MockGitHubServerSuite -Tag 'v2.3.0' -ZipPath $tampered.ZipPath -SumsText $tampered.SumsText
+                $s1 = Start-MockGitHubServerSuite -Tag $mockTag -ZipPath $tampered.ZipPath -SumsText $tampered.SumsText
                 try {
                     $ctx.EndpointConfig = $s1.EndpointConfig
                     { Invoke-NoVpnNetFixUpdate -Context $ctx -NoConfirm -ApplyInSandbox } | Should Throw
@@ -184,11 +187,11 @@ Describe 'R3: Обновление без VPN (codeload + api) и подкиды
                 } finally { $s1.Stop() }
 
                 # 2. Лишний непроверенный файл в архиве
-                $extra = New-MockNetFixPackArchive -RepoRoot $repoRoot -WorkDir $sb.WorkDir -TagVersion '2.3.0' -ScriptVersion '2.3.0' -MutateAfterSums {
+                $extra = New-MockNetFixPackArchive -RepoRoot $repoRoot -WorkDir $sb.WorkDir -MutateAfterSums {
                     param($dir)
                     [IO.File]::WriteAllText((Join-Path $dir 'scripts\evil.ps1'), "Write-Host 'bad'", [Text.UTF8Encoding]::new($true))
                 }
-                $s2 = Start-MockGitHubServerSuite -Tag 'v2.3.0' -ZipPath $extra.ZipPath -SumsText $extra.SumsText
+                $s2 = Start-MockGitHubServerSuite -Tag $mockTag -ZipPath $extra.ZipPath -SumsText $extra.SumsText
                 try {
                     $ctx.EndpointConfig = $s2.EndpointConfig
                     { Invoke-NoVpnNetFixUpdate -Context $ctx -NoConfirm -ApplyInSandbox } | Should Throw
@@ -196,20 +199,20 @@ Describe 'R3: Обновление без VPN (codeload + api) и подкиды
                 } finally { $s2.Stop() }
 
                 # 3. Файл, заявленный в SHA256SUMS.txt, удалён из архива
-                $missing = New-MockNetFixPackArchive -RepoRoot $repoRoot -WorkDir $sb.WorkDir -TagVersion '2.3.0' -ScriptVersion '2.3.0' -MutateAfterSums {
+                $missing = New-MockNetFixPackArchive -RepoRoot $repoRoot -WorkDir $sb.WorkDir -MutateAfterSums {
                     param($dir)
                     [IO.File]::Delete((Join-Path $dir 'README.txt'))
                 }
-                $s3 = Start-MockGitHubServerSuite -Tag 'v2.3.0' -ZipPath $missing.ZipPath -SumsText $missing.SumsText
+                $s3 = Start-MockGitHubServerSuite -Tag $mockTag -ZipPath $missing.ZipPath -SumsText $missing.SumsText
                 try {
                     $ctx.EndpointConfig = $s3.EndpointConfig
                     { Invoke-NoVpnNetFixUpdate -Context $ctx -NoConfirm -ApplyInSandbox } | Should Throw
                     $s3.Codeload.HitCount() | Should Be 1
                 } finally { $s3.Stop() }
 
-                # 4. Несовпадение версии в scripts/NetFix.ps1 (2.1.9 вместо 2.3.0)
-                $badVer = New-MockNetFixPackArchive -RepoRoot $repoRoot -WorkDir $sb.WorkDir -TagVersion '2.3.0' -ScriptVersion '2.1.9'
-                $s4 = Start-MockGitHubServerSuite -Tag 'v2.3.0' -ZipPath $badVer.ZipPath -SumsText $badVer.SumsText
+                # 4. Несовпадение версии в scripts/NetFix.ps1 (старый скрипт внутри нового релиза)
+                $badVer = New-MockNetFixPackArchive -RepoRoot $repoRoot -WorkDir $sb.WorkDir -ScriptVersion '2.1.9'
+                $s4 = Start-MockGitHubServerSuite -Tag $mockTag -ZipPath $badVer.ZipPath -SumsText $badVer.SumsText
                 try {
                     $ctx.EndpointConfig = $s4.EndpointConfig
                     { Invoke-NoVpnNetFixUpdate -Context $ctx -NoConfirm -ApplyInSandbox } | Should Throw
@@ -217,8 +220,8 @@ Describe 'R3: Обновление без VPN (codeload + api) и подкиды
                 } finally { $s4.Stop() }
 
                 # 5. Недействительная подпись драйвера WinDivert64.sys
-                $goodPack = New-MockNetFixPackArchive -RepoRoot $repoRoot -WorkDir $sb.WorkDir -TagVersion '2.3.0' -ScriptVersion '2.3.0'
-                $s5 = Start-MockGitHubServerSuite -Tag 'v2.3.0' -ZipPath $goodPack.ZipPath -SumsText $goodPack.SumsText
+                $goodPack = New-MockNetFixPackArchive -RepoRoot $repoRoot -WorkDir $sb.WorkDir
+                $s5 = Start-MockGitHubServerSuite -Tag $mockTag -ZipPath $goodPack.ZipPath -SumsText $goodPack.SumsText
                 try {
                     $ctx.EndpointConfig = $s5.EndpointConfig
                     $ctx.SignatureVerifier = { param($p) [pscustomobject]@{ Valid = $false; Status = 'HashMismatch' } }
@@ -344,8 +347,8 @@ Describe 'R3: Обновление без VPN (codeload + api) и подкиды
             $sb = New-NetFixTestSandbox -RepoRoot $repoRoot -CopyPayload -CopyScripts
             try {
                 [IO.File]::WriteAllText((Join-Path $sb.PackDir 'UPDATE-REPO.txt'), "Patobann/NetFix-FriendPack`r`n", [Text.UTF8Encoding]::new($false))
-                $pack = New-MockNetFixPackArchive -RepoRoot $repoRoot -WorkDir $sb.WorkDir -TagVersion '2.3.0' -ScriptVersion '2.3.0'
-                $suite = Start-MockGitHubServerSuite -Tag 'v2.3.0' -ZipPath $pack.ZipPath -SumsText $pack.SumsText
+                $pack = New-MockNetFixPackArchive -RepoRoot $repoRoot -WorkDir $sb.WorkDir
+                $suite = Start-MockGitHubServerSuite -Tag $mockTag -ZipPath $pack.ZipPath -SumsText $pack.SumsText
                 try {
                     $ctx = New-TestNetFixContext -Sandbox $sb -EndpointConfig $suite.EndpointConfig
 
@@ -353,7 +356,7 @@ Describe 'R3: Обновление без VPN (codeload + api) и подкиды
                     $cRel = Import-ZapretCandidate -Context $ctx -SourceKind 'NetFixRelease'
                     Assert-MockCalled Assert-NetFixReleaseSignature -Times 1 -Exactly -Scope It
                     $cRel.Layout | Should Be 'NetFixPack'
-                    $cRel.EngineVersion | Should Be '2.3.0'
+                    $cRel.EngineVersion | Should Be $mockVersion
 
                     # (b) Локальный ZIP с bin\winws2.exe
                     $zapRoot = New-MockZapretEngineDir -RepoRoot $repoRoot -DestDir (Join-Path $sb.WorkDir 'zap-root') -Layout 'ZapretRoot'

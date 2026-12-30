@@ -33,3 +33,11 @@ jobs:
 
       - name: Check offline compatibility
         run: .\tests\Compatibility.Offline.ps1
+
+      - name: Build and test Windows installer
+        env:
+          NETFIX_TEST_HOST: ${{ runner.environment }}
+        run: |
+          & .\tools\build-release.ps1 -Repo $env:GITHUB_REPOSITORY
+          & .\tools\build-installer.ps1
+          & .\tests\Installer.Smoke.ps1

@@ -1,7 +1,7 @@
 @echo off
 setlocal DisableDelayedExpansion
 chcp 65001 >nul
-title NetFix FriendPack 2.2.2 - Меню и интерфейс
+title NetFix FriendPack 2.3.0 - Меню и интерфейс
 set "BASE=%~dp0"
 if exist "%SystemRoot%" (cd /d "%SystemRoot%")
 if not exist "%BASE%scripts\NetFix.ps1" goto missing
@@ -14,7 +14,7 @@ if exist "%BASE%scripts\NetFix.Gui.ps1" (
 )
 :menu
 cls
-echo NetFix FriendPack 2.2.2 / Zapret 2.0.0 (Windows x64)
+echo NetFix FriendPack 2.3.0 / Zapret 2.0.0 (Windows x64)
 echo [1] Установить обход (или проверить установленную службу)
 echo [2] Проверить работу обхода и доступность сайтов
 echo [3] Настройки (профиль, автопоиск ТСПУ, DNS браузеров, обновления)
